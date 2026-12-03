@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "langchain-opami"
+version = "0.1.0"
+description = "Opami Protect middleware for LangChain agents: hide private data before the model call, put it back in the answer."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Opami", email = "noreply@opami.ai" }]
+dependencies = [
+    "langchain>=1.0,<2",
+    "opami-protect>=0.1.0,<0.2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://opami.ai"
+Repository = "https://github.com/opamiai/langchain-opami"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/langchain_opami"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
