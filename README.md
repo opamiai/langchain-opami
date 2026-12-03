@@ -37,42 +37,81 @@ result = agent.invoke({"messages": [{"role": "user", "content": ticket}]})
 print(result["messages"][-1].content)  # real details are back
 ```
 
+Put `OpamiProtectMiddleware` **last** in the `middleware` list. The first
+middleware in the list wraps the model call outermost, so the last one sits
+closest to the model: anything another middleware adds to the request is then
+protected too.
+
 `OpamiProtectMiddleware(client=None, *, apply_to_input=True,
-apply_to_tool_results=True, **protect_options)`. Pass your own
-`opami_protect.OpamiProtect` client as `client`. Other keyword options, such as
-`exclude=["email"]`, go to `client.protect(...)` on every call. (`protect` takes
-`model`, `exclude` and `idempotency_key` in `opami-protect` 0.1; for replace mode
-call `client.detect(output="replace")` yourself, it has no restore.)
+apply_to_tool_results=True, allow_unprotected_blocks=False, **protect_options)`.
+Pass your own `opami_protect.OpamiProtect` client as `client`. Other keyword
+options, such as `exclude=["email"]` or `model=...`, go to `client.protect(...)`
+on every call. `idempotency_key` is refused, because the middleware makes many
+protect calls and the API refuses a reused key; the client makes a new key for
+each call. (For replace mode call `client.detect(output="replace")` yourself; it
+has no restore.)
 
 ## What it does
 
-- `before_model`: one `client.protect(...)` call per model call. It replaces the
-  text of user (human) and tool messages that the model has not seen yet with the
-  badged text. Only badged text reaches the model. The system prompt is not
+- `wrap_model_call` (and `awrap_model_call` for `ainvoke`): for each model call,
+  the text of the whole outgoing conversation, meaning every user (human), tool
+  and earlier AI message in the request, AI tool-call arguments included, goes
+  through `client.protect(...)`. Only the request sent to the model is badged.
+  The agent state and checkpoints keep the real text. The system prompt is not
   changed.
-- `after_model`: `restore(text, placeholders)` on the AI message's text and on its
-  tool-call arguments, so the agent, its tools and the caller see the real
-  details. Before the next model call, the real details in earlier AI messages
-  are badged again locally, so the model never sees them.
-- The placeholder map is kept in agent state for one run. It is reset when the
-  run starts and cleared when it ends. It is not written to a store or a log,
-  nothing is kept on the middleware object, and nothing is shared between runs.
-  The map is in a checkpoint only while a run is in progress.
-- Each protect call numbers placeholders from 1. If a later call (a tool result,
-  say) reuses a name for a different detail, the new one is renamed, for example
-  `[PERSON_1_r2]`, so every name in a run means one detail.
-- If Opami Protect changes the boundaries between the texts of one call, the
-  middleware raises `OpamiProtectError` and sends nothing to the model.
+- The AI message in the model's response is restored with
+  `restore(text, placeholders)`, on its text and its tool-call arguments, before
+  the agent, its tools or the caller see it.
+- The placeholder map exists only inside that one model call. It is never put in
+  agent state, a store, a log or a checkpoint, and nothing is kept on the
+  middleware object or shared between calls, runs or threads. A follow-up on the
+  same thread (with a checkpointer) is protected from scratch, earlier AI
+  answers included, so it sends no real details to the model and placeholder
+  numbers cannot clash with earlier turns.
+- The API takes at most 20,000 characters per call. When the conversation is
+  longer, the middleware splits it into batches of at most 20,000 characters
+  (whole message texts, never split) and makes one protect call per batch. Each
+  call numbers placeholders from 1, so a name that means a different detail in a
+  later batch is renamed, for example `[PERSON_1_r2]`: every name the model sees
+  means one detail. A single text longer than 20,000 characters raises
+  `OpamiProtectError` before the model is called.
+
+### What is protected, and what fails closed
+
+- A `ChatMessage` with role `user` counts as a user message, and a
+  `FunctionMessage` as a tool message. Any other non-system message is always
+  protected.
+- Plain string content and `text` and `text-plain` blocks are protected,
+  together with the `title` and `context` of those blocks (top level, `extras` or
+  `metadata`), because providers copy them into the request.
+- Image, audio and video blocks pass through unchanged. **Text inside media is
+  not protected**: a scanned ID or a screenshot reaches the model as it is.
+- Any other block in a user or tool message (`file`, `document`, `non_standard`,
+  ...) raises `OpamiProtectError` before the model call, because it could carry
+  real details. Pass `allow_unprotected_blocks=True` to let such blocks through
+  unbadged.
+- In AI messages, text blocks and tool-call arguments are protected. Other AI
+  blocks, such as reasoning, are never restored, so they still hold only badged
+  text.
+- If Opami Protect fails, or changes the boundaries between the texts of one
+  call, the middleware raises and sends nothing to the model.
+
+## Cost
+
+Every model call protects, and bills, the whole conversation again. An agent
+that calls tools makes several model calls per turn, and a long thread sends
+more text each turn, so long agent threads cost more per turn.
 
 ## Limits
 
 - Python only. A JS version is a separate piece of work.
-- Runs per thread: with a checkpointer, AI messages from an earlier run were
-  restored when that run ended, and the map is gone, so they cannot be badged
-  again. Start each run without earlier AI messages that hold real details, or do
-  not persist them.
+- Only the agent's own model call is protected. Middleware that calls a model
+  of its own (summarization, for example) sends the real text to that model.
 - The restore is an exact match: the model must keep placeholders as written.
-- The hooks are sync and use the sync client. `ainvoke` runs them in a thread.
+- Structured output is restored when it is a dict, list or string; a Pydantic
+  object from `response_format` is returned as the model wrote it.
+- Under `ainvoke`, a sync `OpamiProtect` client runs in a worker thread; an
+  `AsyncOpamiProtect` client is awaited.
 
 ## Develop
 

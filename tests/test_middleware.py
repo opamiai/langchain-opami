@@ -1,3 +1,4 @@
+import asyncio
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -5,11 +6,12 @@ from typing import Any
 import pytest
 from conftest import ScriptedChatModel
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, ChatMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from langchain_opami import OpamiProtectError, OpamiProtectMiddleware
+from langchain_opami.middleware import MAX_CHARS
 
 TICKET = "Ana Silva wrote from ana.silva@lusomar.example about invoice 2041."
 REAL = ["Ana Silva", "ana.silva@lusomar.example", "Bruno Costa", "Marta Reis"]
@@ -56,22 +58,26 @@ def test_tool_loop_badges_tool_results_and_hides_restored_ai_messages(client, ap
                 content="",
                 tool_calls=[{"name": "lookup", "args": {"email": "[EMAIL_1]"}, "id": "c1"}],
             ),
-            AIMessage(content="[PERSON_1] asked; the owner is [PERSON_1_r2]."),
+            AIMessage(content="[PERSON_1] asked; the owner is [PERSON_2]."),
         ]
     )
     agent = create_agent(model, tools=[lookup], middleware=[OpamiProtectMiddleware(client)])
 
     result = ask(agent, TICKET)
 
-    # The tool runs with the real email, because after_model restored the tool call.
+    # The tool runs with the real email, because the response was restored.
     assert received == ["ana.silva@lusomar.example"]
     # The model never sees a real detail, not even in its own earlier tool call.
     assert len(model.seen) == 2
     for sent in model.seen:
         assert not any(real in sent for real in REAL)
-    assert "[PERSON_1_r2]" in model.seen[1]  # same name from a later call is renamed
+    # The second call protects the whole conversation again, the AI tool call included.
+    assert "[EMAIL_1]" in model.seen[1] and "[PERSON_2]" in model.seen[1]
+    assert "ana.silva@lusomar.example" in api_calls[1]["text"]
     assert result["messages"][-1].content == "Ana Silva asked; the owner is Bruno Costa."
-    assert len(api_calls) == 2  # one protect call per model call that had new text
+    assert len(api_calls) == 2  # one protect call per model call
+    # The agent state keeps the real text.
+    assert result["messages"][0].content == TICKET
 
 
 def test_text_blocks_of_one_message_are_protected_together(client, api_calls):
@@ -123,13 +129,10 @@ def test_placeholder_map_does_not_leak_into_a_second_run(client):
     # Run two's [PERSON_1] is Marta; [EMAIL_1] is unknown to run two and stays as written.
     assert second["messages"][-1].content == "Hello Marta Reis and [EMAIL_1]."
     assert "ana.silva" not in model.seen[1] and "Ana Silva" not in model.seen[1]
-    # Nothing is left in the checkpoint or on the middleware once the run ends.
+    # No map is kept in the checkpoint (history included) or on the middleware.
     for thread in ("one", "two"):
-        values = agent.get_state({"configurable": {"thread_id": thread}}).values
-        assert not values.get("opami_placeholders")
-        assert not values.get("opami_seen")
-    stored_first = agent.get_state({"configurable": {"thread_id": "one"}}).values["messages"][0]
-    assert "Ana Silva" not in stored_first.content
+        for snapshot in agent.get_state_history({"configurable": {"thread_id": thread}}):
+            assert not any("opami" in key for key in snapshot.values)
     assert "Ana Silva" not in repr(vars(middleware))
     assert "ana.silva" not in repr(vars(middleware))
 
@@ -231,3 +234,105 @@ def test_multi_paragraph_message_is_protected(client, api_calls):
     assert len(api_calls) == 1
     assert not any(real in model.seen[0] for real in REAL)
     assert "Ana Silva" in result["messages"][-1].content
+
+
+def test_same_thread_follow_up_sends_only_badged_text(client, api_calls):
+    model = ScriptedChatModel(
+        replies=[
+            AIMessage(content="Dear [PERSON_1], we will write to [EMAIL_1]."),
+            AIMessage(content="[PERSON_1] is now with [PERSON_2]."),
+        ]
+    )
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)], checkpointer=InMemorySaver())
+
+    ask(agent, TICKET, thread="same")
+    second = ask(agent, "Bruno Costa takes over from Ana Silva.", thread="same")
+
+    # The second model call holds the first question, the restored first answer and
+    # the follow-up, all badged in one protect call with one numbering.
+    assert len(model.seen) == 2 and len(api_calls) == 2
+    assert not any(real in model.seen[1] for real in REAL)
+    assert "Dear [PERSON_1], we will write to [EMAIL_1]." in model.seen[1]
+    assert "[PERSON_2] takes over from [PERSON_1]." in model.seen[1]
+    assert "_r2" not in model.seen[1]
+    assert second["messages"][-1].content == "Ana Silva is now with Bruno Costa."
+    # The checkpointed state keeps the real text.
+    stored = [m.content for m in second["messages"]]
+    assert stored == [
+        TICKET,
+        "Dear Ana Silva, we will write to ana.silva@lusomar.example.",
+        "Bruno Costa takes over from Ana Silva.",
+        "Ana Silva is now with Bruno Costa.",
+    ]
+
+
+def test_long_conversation_is_protected_in_batches(client, api_calls):
+    filler = "x" * 12_000
+    messages = [
+        HumanMessage(content=f"Ana Silva {filler}"),
+        HumanMessage(content=f"Bruno Costa {filler}"),
+        HumanMessage(content=f"Marta Reis {filler} Ana Silva"),
+    ]
+    model = ScriptedChatModel(replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+
+    result = agent.invoke({"messages": messages})
+
+    assert len(api_calls) == 3
+    assert all(len(call["text"]) <= MAX_CHARS for call in api_calls)
+    sent = model.seen[0]
+    assert not any(real in sent for real in REAL)
+    # Each batch numbers from 1; clashes are renamed, so each name means one person.
+    assert "[PERSON_1] xxx" in sent
+    assert "[PERSON_1_r2] xxx" in sent
+    assert "[PERSON_1_r3] xxx" in sent
+    assert result["messages"][-1].content == "Ana Silva, Bruno Costa, Marta Reis."
+
+
+def test_batches_fill_up_to_the_limit(client, api_calls):
+    messages = [HumanMessage(content=f"Ana Silva {'y' * 4_000}") for _ in range(10)]
+    model = ScriptedChatModel(replies=[AIMessage(content="ok [PERSON_1]")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+
+    result = agent.invoke({"messages": messages})
+
+    assert 2 <= len(api_calls) <= 3
+    assert all(len(call["text"]) <= MAX_CHARS for call in api_calls)
+    assert "_r2" not in model.seen[0]  # the same person keeps one name across batches
+    assert result["messages"][-1].content == "ok Ana Silva"
+
+
+def test_single_text_over_the_limit_raises_before_the_model_call(client, api_calls):
+    model = ScriptedChatModel(replies=[AIMessage(content="never sent")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+    text = "Ana Silva " + "z" * MAX_CHARS
+
+    with pytest.raises(OpamiProtectError, match="20000"):
+        agent.invoke({"messages": [HumanMessage(content=text)]})
+
+    assert model.seen == []
+    assert api_calls == []
+
+
+def test_async_invoke_protects_and_restores(client, api_calls):
+    model = ScriptedChatModel(replies=[AIMessage(content="Dear [PERSON_1].")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+
+    result = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content=TICKET)]}))
+
+    assert not any(real in model.seen[0] for real in REAL)
+    assert result["messages"][-1].content == "Dear Ana Silva."
+
+
+def test_chat_message_with_user_role_is_protected(client):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+
+    agent.invoke({"messages": [ChatMessage(role="user", content=TICKET)]})
+
+    assert not any(real in model.seen[0] for real in REAL)
+
+
+def test_idempotency_key_option_is_refused(client):
+    with pytest.raises(ValueError):
+        OpamiProtectMiddleware(client, idempotency_key="k1")

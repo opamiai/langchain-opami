@@ -15,10 +15,23 @@ middleware integrations.
 `OpamiProtectMiddleware` is an `AgentMiddleware` that hides private data from
 the model with Opami Protect and puts it back in the answer:
 
-- `before_model` replaces the text of user and tool messages with badged text
-  (for example `[PERSON_1]`) using one `protect` call per model call.
-- `after_model` restores the real details in the AI message.
-- The placeholder map lives in agent state for one run only.
+- `wrap_model_call` sends the whole outgoing conversation (user, tool and
+  earlier AI messages) through Opami Protect for each model call and replaces
+  the text with placeholders (for example `[PERSON_1]`) in the request only. The
+  agent state and checkpoints keep the real text.
+- The AI message in the response is restored before the agent, its tools or the
+  caller see it.
+- The placeholder map lives only inside one model call; it is never stored in
+  state or a checkpoint. A follow-up on the same thread is protected again from
+  scratch, earlier AI answers included.
+- Conversations over 20,000 characters are protected in several calls.
+- `text` and `text-plain` blocks (with their `title` and `context`) are
+  protected; image, audio and video pass through, so text inside media is not
+  protected. Any other block raises before the model call unless
+  `allow_unprotected_blocks=True`.
+- Put it last in the `middleware` list, so it wraps the model call most closely.
+- Every model call protects, and bills, the whole conversation again, so long
+  agent threads cost more per turn.
 
 ```bash
 pip install langchain-opami

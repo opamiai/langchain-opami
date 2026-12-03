@@ -1,37 +1,50 @@
-"""OpamiProtectMiddleware: hide private data before the model call, restore it after.
+"""OpamiProtectMiddleware: hide private data from the model, put it back in the answer.
 
 Placeholders are pseudonymisation, not anonymity: anything Opami Protect misses
 stays in the text, and the rest of the text can still identify a person.
 """
 
+import asyncio
 import dataclasses
+import inspect
 import re
 import secrets
-from collections.abc import Callable
-from typing import Annotated, Any, NotRequired
+from collections.abc import Awaitable, Callable
+from typing import Any
 
-from langchain.agents.middleware import AgentMiddleware, AgentState
-from langchain.agents.middleware.types import PrivateStateAttr
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
-from langgraph.runtime import Runtime
+from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    BaseMessage,
+    ChatMessage,
+    FunctionMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from opami_protect import OpamiProtect, Placeholder, restore
+
+# The most characters the API takes in one call.
+MAX_CHARS = 20_000
 
 # Block types that carry no text for the model to read; they pass through untouched.
 _MEDIA_TYPES = frozenset({"image", "image_url", "audio", "input_audio", "video"})
 # Block types whose "text" field is protected.
 _TEXT_TYPES = frozenset({"text", "text-plain"})
+# String fields of a text block that providers copy into the model request.
+_META_KEYS = ("title", "context")
+# Keys of an AI content block that hold tool-call arguments.
+_ARGS_KEYS = ("input", "args")
+
+# Where a text sits: (message index, field, path inside that field).
+_Path = tuple[str | int, ...]
+_Slot = tuple[int, str, _Path]
 
 
 class OpamiProtectError(RuntimeError):
     """Raised when the middleware cannot guarantee that only badged text is sent."""
-
-
-class OpamiProtectState(AgentState[Any]):
-    """Agent state plus the per-run placeholder map. Both fields are private and
-    cleared when the run ends."""
-
-    opami_placeholders: NotRequired[Annotated[list[dict[str, str]] | None, PrivateStateAttr]]
-    opami_seen: NotRequired[Annotated[list[str] | None, PrivateStateAttr]]
 
 
 def _replace_all(text: str, mapping: dict[str, str]) -> str:
@@ -54,7 +67,7 @@ def _map_value(value: Any, fn: Callable[[str], str]) -> Any:
 
 
 def _map_content(content: Any, fn: Callable[[str], str]) -> Any:
-    """Apply ``fn`` to the text of a message content (a str or a list of blocks)."""
+    """Apply ``fn`` to the text and tool-call arguments of a message content."""
     if isinstance(content, str):
         return fn(content)
     if not isinstance(content, list):
@@ -65,47 +78,64 @@ def _map_content(content: Any, fn: Callable[[str], str]) -> Any:
             blocks.append(fn(block))
         elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
             blocks.append({**block, "text": fn(block["text"])})
-        elif isinstance(block, dict) and isinstance(block.get("input"), dict):
-            blocks.append({**block, "input": _map_value(block["input"], fn)})
+        elif isinstance(block, dict) and any(isinstance(block.get(k), dict) for k in _ARGS_KEYS):
+            blocks.append(
+                {k: (_map_value(v, fn) if k in _ARGS_KEYS and isinstance(v, dict) else v) for k, v in block.items()}
+            )
         else:
             blocks.append(block)
     return blocks
 
 
-_META_KEYS = ("title", "context")
-_Slot = tuple[int, tuple[str, ...]]
+def _leaves(value: Any, path: _Path) -> list[tuple[_Path, str]]:
+    """Every non-blank string inside a JSON-like value, with its path."""
+    if isinstance(value, str):
+        return [(path, value)] if value.strip() else []
+    out: list[tuple[_Path, str]] = []
+    if isinstance(value, list):
+        for i, v in enumerate(value):
+            out += _leaves(v, (*path, i))
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            out += _leaves(v, (*path, k))
+    return out
 
 
-def _text_slots(content: Any, allow_unprotected: bool = False) -> list[tuple[_Slot | None, str]]:
-    """The (slot, text) pairs of a content that should be protected.
+def _text_block_slots(j: int, block: dict[str, Any]) -> list[tuple[_Path, str]]:
+    """The text of a text block, plus its ``title`` and ``context`` strings (top
+    level, ``extras`` or ``metadata``), because providers copy them into the request."""
+    slots: list[tuple[_Path, str]] = []
+    if block["text"].strip():
+        slots.append(((j, "text"), block["text"]))
+    for key in _META_KEYS:
+        if isinstance(block.get(key), str) and block[key].strip():
+            slots.append(((j, key), block[key]))
+    for holder in ("extras", "metadata"):
+        inner = block.get(holder)
+        if isinstance(inner, dict):
+            for key in _META_KEYS:
+                if isinstance(inner.get(key), str) and inner[key].strip():
+                    slots.append(((j, holder, key), inner[key]))
+    return slots
 
-    A slot is None for a plain string content, else (block index, key path).
-    Text blocks (``text``, ``text-plain``) and plain strings are protected, and so
-    are the ``title`` and ``context`` strings of a block (top level, ``extras`` or
-    ``metadata``), because providers copy them into the model request. Media blocks
-    pass through. Any other block could carry text that would reach the model
-    unbadged, so it raises OpamiProtectError unless ``allow_unprotected`` is set.
+
+def _input_slots(content: Any, allow_unprotected: bool) -> list[tuple[_Path, str]]:
+    """The texts of a user or tool message content that must be protected.
+
+    Plain strings and text blocks (``text``, ``text-plain``) are protected. Media
+    blocks pass through. Any other block could carry text that would reach the
+    model unbadged, so it raises OpamiProtectError unless ``allow_unprotected``.
     """
     if isinstance(content, str):
-        return [(None, content)] if content.strip() else []
-    slots: list[tuple[_Slot | None, str]] = []
+        return [((), content)] if content.strip() else []
+    slots: list[tuple[_Path, str]] = []
     if isinstance(content, list):
         for j, block in enumerate(content):
             if isinstance(block, str):
                 if block.strip():
-                    slots.append(((j, ()), block))
+                    slots.append(((j,), block))
             elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
-                if block["text"].strip():
-                    slots.append(((j, ("text",)), block["text"]))
-                for key in _META_KEYS:
-                    if isinstance(block.get(key), str) and block[key].strip():
-                        slots.append(((j, (key,)), block[key]))
-                for holder in ("extras", "metadata"):
-                    inner = block.get(holder)
-                    if isinstance(inner, dict):
-                        for key in _META_KEYS:
-                            if isinstance(inner.get(key), str) and inner[key].strip():
-                                slots.append(((j, (holder, key)), inner[key]))
+                slots += _text_block_slots(j, block)
             elif isinstance(block, dict) and block.get("type") in _MEDIA_TYPES:
                 continue
             elif not allow_unprotected:
@@ -117,19 +147,37 @@ def _text_slots(content: Any, allow_unprotected: bool = False) -> list[tuple[_Sl
     return slots
 
 
-def _set_path(node: dict[str, Any], path: tuple[str, ...], text: str) -> dict[str, Any]:
-    if len(path) == 1:
-        return {**node, path[0]: text}
-    return {**node, path[0]: _set_path(node[path[0]], path[1:], text)}
+def _ai_slots(content: Any) -> list[tuple[_Path, str]]:
+    """The texts of an AI message content that must be protected: plain strings,
+    text blocks and tool-call arguments (``input``/``args``). Other AI blocks, such
+    as reasoning, are never restored, so they still hold only badged text."""
+    if isinstance(content, str):
+        return [((), content)] if content.strip() else []
+    slots: list[tuple[_Path, str]] = []
+    if isinstance(content, list):
+        for j, block in enumerate(content):
+            if isinstance(block, str):
+                if block.strip():
+                    slots.append(((j,), block))
+            elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
+                slots += _text_block_slots(j, block)
+            elif isinstance(block, dict):
+                for key in _ARGS_KEYS:
+                    if isinstance(block.get(key), dict):
+                        slots += _leaves(block[key], (j, key))
+    return slots
 
 
-def _set_slot(content: Any, slot: _Slot | None, text: str) -> Any:
-    if slot is None:
+def _set_in(node: Any, path: _Path, text: str) -> Any:
+    """A copy of ``node`` with the string at ``path`` replaced by ``text``."""
+    if not path:
         return text
-    index, path = slot
-    block = content[index]
-    content[index] = text if isinstance(block, str) else _set_path(block, path, text)
-    return content
+    head, rest = path[0], path[1:]
+    if isinstance(node, list):
+        copy = list(node)
+        copy[head] = _set_in(node[head], rest, text)  # type: ignore[index]
+        return copy
+    return {**node, head: _set_in(node[head], rest, text)}
 
 
 def _suffixed(name: str, n: int) -> str:
@@ -138,20 +186,19 @@ def _suffixed(name: str, n: int) -> str:
     return f"{name}_r{n}"
 
 
-class OpamiProtectMiddleware(AgentMiddleware[OpamiProtectState, Any, Any]):
+class OpamiProtectMiddleware(AgentMiddleware):
     """Hide private data from the model with Opami Protect, and put it back in the answer.
 
-    ``before_model`` makes one ``client.protect(...)`` call for the user and tool
-    messages the model has not seen yet and replaces their text with the badged
-    text. ``after_model`` restores the real details in the AI message, so the
-    agent, its tools and the caller see them. Before the next model call, the
-    real details in earlier AI messages are badged again locally, so only badged
-    text reaches the model.
+    ``wrap_model_call`` protects the whole request for each model call: the text
+    of every user, tool and earlier AI message is sent to ``client.protect(...)``
+    (one call per 20,000 characters) and replaced with the badged text in the
+    request only. The agent state and checkpoints keep the real text. The AI
+    message in the response is restored with ``restore(text, placeholders)``
+    before the agent, its tools or the caller see it.
 
-    The placeholder map lives in the agent state for one run. It is reset when
-    the run starts and cleared when it ends; nothing is kept on the middleware
-    object or shared between runs. Placeholders are pseudonymisation, not
-    anonymity.
+    The placeholder map exists only inside that one model call. It is not put in
+    agent state, a store, a log or a checkpoint, and nothing is shared between
+    calls or runs. Placeholders are pseudonymisation, not anonymity.
 
     Args:
         client: An ``opami_protect.OpamiProtect`` client. Defaults to
@@ -164,10 +211,9 @@ class OpamiProtectMiddleware(AgentMiddleware[OpamiProtectState, Any, Any]):
             the model call, because it could carry real details. Set True to let
             such blocks reach the model unbadged. Default False.
         **protect_options: Passed to ``client.protect`` on every call, for
-            example ``exclude=["email"]`` or ``model=...``.
+            example ``exclude=["email"]`` or ``model=...``. ``idempotency_key``
+            is refused: one key cannot be reused across calls.
     """
-
-    state_schema = OpamiProtectState
 
     def __init__(
         self,
@@ -179,130 +225,186 @@ class OpamiProtectMiddleware(AgentMiddleware[OpamiProtectState, Any, Any]):
         **protect_options: Any,
     ) -> None:
         super().__init__()
+        if "idempotency_key" in protect_options:
+            raise ValueError(
+                "idempotency_key cannot be set on the middleware: it makes several protect "
+                "calls, and the API refuses a key that is reused. The client makes a new key "
+                "for each call."
+            )
         self._client = client if client is not None else OpamiProtect()
         self._apply_to_input = apply_to_input
         self._apply_to_tool_results = apply_to_tool_results
         self._allow_unprotected = allow_unprotected_blocks
         self._options = dict(protect_options)
 
-    # Run boundaries: the map exists for one run only.
+    # 1. Find the texts to protect.
 
-    def before_agent(self, state: OpamiProtectState, runtime: Runtime[Any]) -> dict[str, Any] | None:
-        return {"opami_placeholders": None, "opami_seen": None}
+    def _slots(self, messages: list[AnyMessage]) -> list[tuple[_Slot, str]]:
+        slots: list[tuple[_Slot, str]] = []
+        for i, m in enumerate(messages):
+            if isinstance(m, AIMessage):
+                slots += [((i, "content", p), t) for p, t in _ai_slots(m.content)]
+                for k, call in enumerate(m.tool_calls):
+                    slots += [((i, "tool_calls", p), t) for p, t in _leaves(call.get("args"), (k, "args"))]
+            elif isinstance(m, SystemMessage):
+                continue  # the system prompt is not changed
+            elif isinstance(m, HumanMessage) or (isinstance(m, ChatMessage) and m.role == "user"):
+                if self._apply_to_input:
+                    slots += [((i, "content", p), t) for p, t in _input_slots(m.content, self._allow_unprotected)]
+            elif isinstance(m, (ToolMessage, FunctionMessage)):
+                if self._apply_to_tool_results:
+                    slots += [((i, "content", p), t) for p, t in _input_slots(m.content, self._allow_unprotected)]
+            else:
+                # Any other message (ChatMessage with another role, a custom type)
+                # reaches the model too, so it is always protected.
+                slots += [((i, "content", p), t) for p, t in _input_slots(m.content, self._allow_unprotected)]
+        return slots
 
-    def after_agent(self, state: OpamiProtectState, runtime: Runtime[Any]) -> dict[str, Any] | None:
-        return {"opami_placeholders": None, "opami_seen": None}
-
-    def _wants(self, message: AnyMessage) -> bool:
-        if isinstance(message, HumanMessage):
-            return self._apply_to_input
-        if isinstance(message, ToolMessage):
-            return self._apply_to_tool_results
-        return False
-
-    def before_model(self, state: OpamiProtectState, runtime: Runtime[Any]) -> dict[str, Any] | None:
-        messages = list(state["messages"])
-        placeholders = list(state.get("opami_placeholders") or [])
-        seen = list(state.get("opami_seen") or [])
-        changed: dict[int, AnyMessage] = {}
-
-        # 1. Protect the messages the model has not seen yet, in one call.
-        pending = [
-            i for i, m in enumerate(messages) if self._wants(m) and (m.id is None or m.id not in seen)
-        ]
-        slots: list[tuple[int, _Slot | None, str]] = []
-        for i in pending:
-            for index, text in _text_slots(messages[i].content, self._allow_unprotected):
-                slots.append((i, index, text))
-        if slots:
-            texts = [s[2] for s in slots]
-            while True:  # a random delimiter that appears in none of the texts
-                separator = f"\n[[opami-{secrets.token_hex(8)}]]\n"
-                if not any(separator in t for t in texts):
-                    break
-            result = self._client.protect(separator.join(texts), **self._options)
-            parts = result.text.split(separator)
-            if len(parts) != len(slots):
+    @staticmethod
+    def _batches(texts: list[str]) -> tuple[str, list[list[int]]]:
+        """A delimiter found in none of the texts, and the texts' indexes grouped
+        into batches of at most MAX_CHARS characters, delimiters included. A text
+        is never split; one longer than MAX_CHARS raises OpamiProtectError."""
+        for t in texts:
+            if len(t) > MAX_CHARS:
                 raise OpamiProtectError(
-                    "Opami Protect changed the message boundaries; refusing to send the "
-                    "messages to the model."
+                    f"A message text is {len(t)} characters long; Opami Protect takes at most "
+                    f"{MAX_CHARS} characters per call. Refusing to send it to the model."
                 )
-            placeholders, renames = self._merge(placeholders, result.placeholders)
-            contents: dict[int, Any] = {}
-            for (i, index, _text), part in zip(slots, parts):
-                content = contents.get(i)
-                if content is None:
-                    original = messages[i].content
-                    content = original if isinstance(original, str) else list(original)
-                contents[i] = _set_slot(content, index, _replace_all(part, renames))
-            for i, content in contents.items():
-                changed[i] = messages[i].model_copy(update={"content": content})
-        for i in pending:
-            if messages[i].id is not None:
-                seen.append(messages[i].id)
+        while True:  # a random delimiter that appears in none of the texts
+            separator = f"\n[[opami-{secrets.token_hex(8)}]]\n"
+            if not any(separator in t for t in texts):
+                break
+        batches: list[list[int]] = []
+        size = 0
+        for n, t in enumerate(texts):
+            if batches and size + len(separator) + len(t) <= MAX_CHARS:
+                batches[-1].append(n)
+                size += len(separator) + len(t)
+            else:
+                batches.append([n])
+                size = len(t)
+        return separator, batches
 
-        # 2. Badge again, locally, real details restored into earlier AI messages.
-        if placeholders:
-            hide = {}
-            for p in placeholders:
-                if p["text"]:
-                    hide.setdefault(p["text"], p["placeholder"])
-            for i, m in enumerate(messages):
-                if not isinstance(m, AIMessage):
-                    continue
-                update: dict[str, Any] = {}
-                content = _map_content(m.content, lambda t: _replace_all(t, hide))
+    # 2. Badge the request with one batch result at a time.
+
+    def _apply(
+        self,
+        separator: str,
+        batch: list[int],
+        result: Any,
+        placeholders: list[dict[str, str]],
+        badged: list[str | None],
+    ) -> list[dict[str, str]]:
+        parts = result.text.split(separator)
+        if len(parts) != len(batch):
+            raise OpamiProtectError(
+                "Opami Protect changed the message boundaries; refusing to send the "
+                "messages to the model."
+            )
+        placeholders, renames = self._merge(placeholders, result.placeholders)
+        for n, part in zip(batch, parts):
+            badged[n] = _replace_all(part, renames)
+        return placeholders
+
+    @staticmethod
+    def _badged_request(
+        request: ModelRequest, slots: list[tuple[_Slot, str]], badged: list[str | None]
+    ) -> ModelRequest:
+        fields: dict[tuple[int, str], Any] = {}
+        messages = request.messages
+        for ((i, field, path), _text), new in zip(slots, badged):
+            key = (i, field)
+            if key not in fields:
+                fields[key] = getattr(messages[i], field)
+            fields[key] = _set_in(fields[key], path, new)  # type: ignore[arg-type]
+        updates: dict[int, dict[str, Any]] = {}
+        for (i, field), value in fields.items():
+            updates.setdefault(i, {})[field] = value
+        new_messages = [
+            m.model_copy(update=updates[i]) if i in updates else m for i, m in enumerate(messages)
+        ]
+        return request.override(messages=new_messages)
+
+    # 3. Restore the response.
+
+    @staticmethod
+    def _restored(response: Any, placeholders: list[dict[str, str]]) -> Any:
+        if isinstance(response, AIMessage):
+            response = ModelResponse(result=[response])
+        if not placeholders or not isinstance(response, ModelResponse):
+            return response
+
+        def fn(text: str) -> str:
+            return restore(text, placeholders)
+
+        result: list[BaseMessage] = []
+        for m in response.result:
+            update: dict[str, Any] = {}
+            if isinstance(m, (AIMessage, ToolMessage)):
+                content = _map_content(m.content, fn)
                 if content != m.content:
                     update["content"] = content
-                if m.tool_calls:
-                    calls = [
-                        {**c, "args": _map_value(c["args"], lambda t: _replace_all(t, hide))}
-                        for c in m.tool_calls
-                    ]
-                    if calls != list(m.tool_calls):
-                        update["tool_calls"] = calls
-                if update:
-                    changed[i] = m.model_copy(update=update)
+            if isinstance(m, AIMessage) and m.tool_calls:
+                calls = [{**c, "args": _map_value(c["args"], fn)} for c in m.tool_calls]
+                if calls != list(m.tool_calls):
+                    update["tool_calls"] = calls
+            result.append(m.model_copy(update=update) if update else m)
+        structured = response.structured_response
+        if isinstance(structured, (str, list, dict)):
+            structured = _map_value(structured, fn)
+        return dataclasses.replace(response, result=result, structured_response=structured)
 
-        if not changed and not slots:
-            return {"opami_seen": seen} if pending else None
-        return {
-            "messages": list(changed.values()),
-            "opami_placeholders": placeholders,
-            "opami_seen": seen,
-        }
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> Any:
+        slots = self._slots(request.messages)
+        if not slots:
+            return handler(request)
+        texts = [t for _slot, t in slots]
+        separator, batches = self._batches(texts)
+        placeholders: list[dict[str, str]] = []
+        badged: list[str | None] = [None] * len(texts)
+        for batch in batches:
+            result = self._client.protect(separator.join(texts[n] for n in batch), **self._options)
+            placeholders = self._apply(separator, batch, result, placeholders, badged)
+        response = handler(self._badged_request(request, slots, badged))
+        return self._restored(response, placeholders)
 
-    def after_model(self, state: OpamiProtectState, runtime: Runtime[Any]) -> dict[str, Any] | None:
-        placeholders = state.get("opami_placeholders")
-        messages = state["messages"]
-        if not placeholders or not messages or not isinstance(messages[-1], AIMessage):
-            return None
-        ai = messages[-1]
-        update: dict[str, Any] = {}
-        content = _map_content(ai.content, lambda t: restore(t, placeholders))
-        if content != ai.content:
-            update["content"] = content
-        if ai.tool_calls:
-            calls = [
-                {**c, "args": _map_value(c["args"], lambda t: restore(t, placeholders))}
-                for c in ai.tool_calls
-            ]
-            if calls != list(ai.tool_calls):
-                update["tool_calls"] = calls
-        if not update:
-            return None
-        return {"messages": [ai.model_copy(update=update)]}
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> Any:
+        slots = self._slots(request.messages)
+        if not slots:
+            return await handler(request)
+        texts = [t for _slot, t in slots]
+        separator, batches = self._batches(texts)
+        placeholders: list[dict[str, str]] = []
+        badged: list[str | None] = [None] * len(texts)
+        for batch in batches:
+            joined = separator.join(texts[n] for n in batch)
+            if inspect.iscoroutinefunction(getattr(self._client, "protect", None)):
+                result = await self._client.protect(joined, **self._options)  # type: ignore[misc]
+            else:
+                result = await asyncio.to_thread(self._client.protect, joined, **self._options)
+            placeholders = self._apply(separator, batch, result, placeholders, badged)
+        response = await handler(self._badged_request(request, slots, badged))
+        return self._restored(response, placeholders)
 
     @staticmethod
     def _merge(
         existing: list[dict[str, str]], new: list[Placeholder]
     ) -> tuple[list[dict[str, str]], dict[str, str]]:
-        """Add a call's placeholders to the run's map.
+        """Add one protect call's placeholders to the model call's map.
 
         Each protect call numbers its placeholders from 1, so a name can stand for
-        a different detail in a later call. A clash is renamed in the new text
-        (``[PERSON_1]`` becomes ``[PERSON_1_r2]``) so that every name in the run
-        means one detail.
+        a different detail in a later batch. A clash is renamed in the new text
+        (``[PERSON_1]`` becomes ``[PERSON_1_r2]``) so that every name the model
+        sees means one detail.
         """
         merged = list(existing)
         prior = {e["placeholder"]: e["text"] for e in existing}

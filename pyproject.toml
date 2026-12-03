@@ -13,6 +13,8 @@ requires-python = ">=3.11"
 authors = [{ name = "Opami", email = "noreply@opami.ai" }]
 dependencies = [
     "langchain>=1.0,<2",
+    "langchain-core>=1.2.5,<2",
+    "langgraph>=1.0.10,<2",
     "opami-protect>=0.1.0,<0.2",
 ]
 
