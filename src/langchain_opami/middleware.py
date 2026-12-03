@@ -72,24 +72,40 @@ def _map_content(content: Any, fn: Callable[[str], str]) -> Any:
     return blocks
 
 
-def _text_slots(content: Any, allow_unprotected: bool = False) -> list[tuple[int | None, str]]:
-    """The (block index, text) pairs of a content that should be protected.
+_META_KEYS = ("title", "context")
+_Slot = tuple[int, tuple[str, ...]]
 
-    Text blocks (``text``, ``text-plain``) and plain strings are protected and media
-    blocks pass through. Any other block could carry text that would reach the model
+
+def _text_slots(content: Any, allow_unprotected: bool = False) -> list[tuple[_Slot | None, str]]:
+    """The (slot, text) pairs of a content that should be protected.
+
+    A slot is None for a plain string content, else (block index, key path).
+    Text blocks (``text``, ``text-plain``) and plain strings are protected, and so
+    are the ``title`` and ``context`` strings of a block (top level, ``extras`` or
+    ``metadata``), because providers copy them into the model request. Media blocks
+    pass through. Any other block could carry text that would reach the model
     unbadged, so it raises OpamiProtectError unless ``allow_unprotected`` is set.
     """
     if isinstance(content, str):
         return [(None, content)] if content.strip() else []
-    slots: list[tuple[int | None, str]] = []
+    slots: list[tuple[_Slot | None, str]] = []
     if isinstance(content, list):
         for j, block in enumerate(content):
             if isinstance(block, str):
                 if block.strip():
-                    slots.append((j, block))
+                    slots.append(((j, ()), block))
             elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
                 if block["text"].strip():
-                    slots.append((j, block["text"]))
+                    slots.append(((j, ("text",)), block["text"]))
+                for key in _META_KEYS:
+                    if isinstance(block.get(key), str) and block[key].strip():
+                        slots.append(((j, (key,)), block[key]))
+                for holder in ("extras", "metadata"):
+                    inner = block.get(holder)
+                    if isinstance(inner, dict):
+                        for key in _META_KEYS:
+                            if isinstance(inner.get(key), str) and inner[key].strip():
+                                slots.append(((j, (holder, key)), inner[key]))
             elif isinstance(block, dict) and block.get("type") in _MEDIA_TYPES:
                 continue
             elif not allow_unprotected:
@@ -101,11 +117,18 @@ def _text_slots(content: Any, allow_unprotected: bool = False) -> list[tuple[int
     return slots
 
 
-def _set_slot(content: Any, index: int | None, text: str) -> Any:
-    if index is None:
+def _set_path(node: dict[str, Any], path: tuple[str, ...], text: str) -> dict[str, Any]:
+    if len(path) == 1:
+        return {**node, path[0]: text}
+    return {**node, path[0]: _set_path(node[path[0]], path[1:], text)}
+
+
+def _set_slot(content: Any, slot: _Slot | None, text: str) -> Any:
+    if slot is None:
         return text
+    index, path = slot
     block = content[index]
-    content[index] = text if isinstance(block, str) else {**block, "text": text}
+    content[index] = text if isinstance(block, str) else _set_path(block, path, text)
     return content
 
 
@@ -187,7 +210,7 @@ class OpamiProtectMiddleware(AgentMiddleware[OpamiProtectState, Any, Any]):
         pending = [
             i for i, m in enumerate(messages) if self._wants(m) and (m.id is None or m.id not in seen)
         ]
-        slots: list[tuple[int, int | None, str]] = []
+        slots: list[tuple[int, _Slot | None, str]] = []
         for i in pending:
             for index, text in _text_slots(messages[i].content, self._allow_unprotected):
                 slots.append((i, index, text))

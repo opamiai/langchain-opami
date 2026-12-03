@@ -167,6 +167,25 @@ def test_text_plain_block_reaches_the_model_badged(client):
     assert result["messages"][-1].content == "Noted, Ana Silva."
 
 
+@pytest.mark.parametrize("where", ["top", "extras", "metadata"])
+def test_text_plain_title_and_context_reach_the_model_badged(client, where):
+    model = ScriptedChatModel(replies=[AIMessage(content="Noted.")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+    block: dict[str, Any] = {"type": "text-plain", "text": TICKET, "mime_type": "text/plain"}
+    fields = {"title": "Ana Silva report.txt", "context": "Email from ana.silva@lusomar.example"}
+    if where == "top":
+        block.update(fields)
+    else:
+        block[where] = fields
+    message = HumanMessage(content=[block])
+
+    agent.invoke({"messages": [message]}, {"configurable": {"thread_id": "tc" + where}})
+
+    assert len(model.seen) == 1
+    assert not any(real in model.seen[0] for real in REAL)
+    assert "[PERSON_1]" in model.seen[0]
+
+
 @pytest.mark.parametrize(
     "block",
     [
