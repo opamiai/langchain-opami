@@ -137,7 +137,7 @@ def test_placeholder_map_does_not_leak_into_a_second_run(client):
 def test_refuses_to_send_when_message_boundaries_are_lost():
     class Client:
         def protect(self, text: str, **options: Any) -> Any:
-            return SimpleNamespace(text=text.replace("\n\n", " "), placeholders=[])
+            return SimpleNamespace(text=re.sub(r"\n\[[opami-\w+\]]\n", " ", text), placeholders=[])
 
     model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(Client())])  # type: ignore[arg-type]
