@@ -1,5 +1,7 @@
 import asyncio
+import os
 import re
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,7 +13,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from langchain_opami import OpamiProtectError, OpamiProtectMiddleware
-from langchain_opami.middleware import MAX_CHARS
+from langchain_opami.middleware import MAX_CHARS, REFUSED_OPTION_REASONS, REFUSED_OPTIONS
 
 TICKET = "Ana Silva wrote from ana.silva@lusomar.example about invoice 2041."
 REAL = ["Ana Silva", "ana.silva@lusomar.example", "Bruno Costa", "Marta Reis"]
@@ -333,6 +335,48 @@ def test_chat_message_with_user_role_is_protected(client):
     assert not any(real in model.seen[0] for real in REAL)
 
 
-def test_idempotency_key_option_is_refused(client):
-    with pytest.raises(ValueError):
-        OpamiProtectMiddleware(client, idempotency_key="k1")
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("output", "replace"),
+        ("output", "placeholders"),
+        ("seed", "x"),
+        ("locale", "pt"),
+        ("idempotency_key", "k1"),
+        ("text", "x"),
+    ],
+)
+def test_refused_options_raise_before_any_call(client, api_calls, name, value):
+    with pytest.raises(ValueError) as err:
+        OpamiProtectMiddleware(client, **{name: value})
+
+    message = str(err.value)
+    assert name in message
+    assert REFUSED_OPTION_REASONS[name] in message
+    assert value not in message.replace(name, "").replace(REFUSED_OPTION_REASONS[name], "")
+    assert len(api_calls) == 0
+
+
+# The JS twin's list (langchain-opami-js/src/index.js), in camelCase.
+PINNED_JS_REFUSED = ["output", "seed", "locale", "idempotencyKey", "text"]
+
+
+def _snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def test_refused_options_match_pinned_js_list():
+    assert set(REFUSED_OPTIONS) == {_snake(n) for n in PINNED_JS_REFUSED}
+
+
+def test_refused_options_match_js_twin_source():
+    root = os.environ.get("LANGCHAIN_OPAMI_JS") or str(
+        Path(__file__).resolve().parents[2] / "langchain-opami-js"
+    )
+    source = Path(root) / "src" / "index.js"
+    if not source.is_file():
+        pytest.skip(f"no langchain-opami-js checkout at {root}")
+    found = re.search(r"const REFUSED_OPTIONS = \[([^\]]*)\]", source.read_text())
+    assert found, "REFUSED_OPTIONS not found in src/index.js"
+    names = re.findall(r"[\"']([^\"']+)[\"']", found.group(1))
+    assert set(REFUSED_OPTIONS) == {_snake(n) for n in names}

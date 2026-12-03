@@ -46,9 +46,17 @@ protected too.
 apply_to_tool_results=True, allow_unprotected_blocks=False, **protect_options)`.
 Pass your own `opami_protect.OpamiProtect` client as `client`. Other keyword
 options, such as `exclude=["email"]` or `model=...`, go to `client.protect(...)`
-on every call. `idempotency_key` is refused, because the middleware makes many
-protect calls and the API refuses a reused key; the client makes a new key for
-each call. (For replace mode call `client.detect(output="replace")` yourself; it
+on every call. These are refused with a `ValueError` when you build the
+middleware, whatever their value:
+
+- `output`: the middleware can only restore placeholders.
+- `seed`: it would repeat across the calls of a run.
+- `locale`: it only shapes replace mode, which the middleware never uses.
+- `idempotency_key`: the middleware makes many protect calls and the API refuses
+  a reused key; the client makes a new key for each call.
+- `text`: the middleware sets the text of each call itself.
+
+(For replace mode call `client.detect(output="replace")` yourself; it
 has no restore.)
 
 ## What it does

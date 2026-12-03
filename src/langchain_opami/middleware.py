@@ -29,6 +29,19 @@ from opami_protect import OpamiProtect, Placeholder, restore
 # The most characters the API takes in one call.
 MAX_CHARS = 20_000
 
+# Protect options the middleware cannot honour, with the reason for each. Same set
+# as REFUSED_OPTIONS in langchain-opami-js (src/index.js), in Python spelling.
+REFUSED_OPTION_REASONS: dict[str, str] = {
+    "output": "the middleware can only restore placeholders, so replace mode would send fake "
+    "details to the caller as if they were real",
+    "seed": "one seed would make every protect call of a run share the same fakes or tokens",
+    "locale": "locale only shapes the fakes of replace mode, which the middleware never uses",
+    "idempotency_key": "it makes several protect calls, and the API refuses a key that is "
+    "reused; the client makes a new key for each call",
+    "text": "the middleware sets the text of each call itself",
+}
+REFUSED_OPTIONS: tuple[str, ...] = tuple(REFUSED_OPTION_REASONS)
+
 # Block types that carry no text for the model to read; they pass through untouched.
 _MEDIA_TYPES = frozenset({"image", "image_url", "audio", "input_audio", "video"})
 # Block types whose "text" field is protected.
@@ -211,8 +224,12 @@ class OpamiProtectMiddleware(AgentMiddleware):
             the model call, because it could carry real details. Set True to let
             such blocks reach the model unbadged. Default False.
         **protect_options: Passed to ``client.protect`` on every call, for
-            example ``exclude=["email"]`` or ``model=...``. ``idempotency_key``
-            is refused: one key cannot be reused across calls.
+            example ``exclude=["email"]`` or ``model=...``. These are refused
+            with ``ValueError`` at construction, whatever their value: ``output``
+            (only placeholders can be restored), ``seed`` (it would repeat across
+            calls), ``locale`` (it only shapes replace mode), ``idempotency_key``
+            (one key cannot be reused across calls) and ``text`` (the middleware
+            sets it).
     """
 
     def __init__(
@@ -225,12 +242,11 @@ class OpamiProtectMiddleware(AgentMiddleware):
         **protect_options: Any,
     ) -> None:
         super().__init__()
-        if "idempotency_key" in protect_options:
-            raise ValueError(
-                "idempotency_key cannot be set on the middleware: it makes several protect "
-                "calls, and the API refuses a key that is reused. The client makes a new key "
-                "for each call."
-            )
+        for name in REFUSED_OPTIONS:
+            if name in protect_options:
+                raise ValueError(
+                    f"{name} cannot be set on the middleware: {REFUSED_OPTION_REASONS[name]}."
+                )
         self._client = client if client is not None else OpamiProtect()
         self._apply_to_input = apply_to_input
         self._apply_to_tool_results = apply_to_tool_results
