@@ -16,8 +16,10 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMes
 from langgraph.runtime import Runtime
 from opami_protect import OpamiProtect, Placeholder, restore
 
-# Joins the texts of several messages into one protect call and splits them again.
-_SEPARATOR = "\n\n"
+# Block types that carry no text for the model to read; they pass through untouched.
+_MEDIA_TYPES = frozenset({"image", "image_url", "audio", "input_audio", "video"})
+# Block types whose "text" field is protected.
+_TEXT_TYPES = frozenset({"text", "text-plain"})
 
 
 class OpamiProtectError(RuntimeError):
