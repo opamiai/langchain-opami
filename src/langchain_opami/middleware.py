@@ -64,7 +64,9 @@ def _replace_all(text: str, mapping: dict[str, str]) -> str:
     """One-pass, longest-key-first replacement; replaced text is never rescanned."""
     if not mapping or not text:
         return text
-    pattern = re.compile("|".join(re.escape(k) for k in sorted(mapping, key=lambda k: (-len(k), k))))
+    pattern = re.compile(
+        "|".join(re.escape(k) for k in sorted(mapping, key=lambda k: (-len(k), k)))
+    )
     return pattern.sub(lambda m: mapping[m.group(0)], text)
 
 
@@ -89,11 +91,18 @@ def _map_content(content: Any, fn: Callable[[str], str]) -> Any:
     for block in content:
         if isinstance(block, str):
             blocks.append(fn(block))
-        elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
+        elif (
+            isinstance(block, dict)
+            and block.get("type") in _TEXT_TYPES
+            and isinstance(block.get("text"), str)
+        ):
             blocks.append({**block, "text": fn(block["text"])})
         elif isinstance(block, dict) and any(isinstance(block.get(k), dict) for k in _ARGS_KEYS):
             blocks.append(
-                {k: (_map_value(v, fn) if k in _ARGS_KEYS and isinstance(v, dict) else v) for k, v in block.items()}
+                {
+                    k: (_map_value(v, fn) if k in _ARGS_KEYS and isinstance(v, dict) else v)
+                    for k, v in block.items()
+                }
             )
         else:
             blocks.append(block)
@@ -147,7 +156,11 @@ def _input_slots(content: Any, allow_unprotected: bool) -> list[tuple[_Path, str
             if isinstance(block, str):
                 if block.strip():
                     slots.append(((j,), block))
-            elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
+            elif (
+                isinstance(block, dict)
+                and block.get("type") in _TEXT_TYPES
+                and isinstance(block.get("text"), str)
+            ):
                 slots += _text_block_slots(j, block)
             elif isinstance(block, dict) and block.get("type") in _MEDIA_TYPES:
                 continue
@@ -155,7 +168,8 @@ def _input_slots(content: Any, allow_unprotected: bool) -> list[tuple[_Path, str
                 kind = block.get("type") if isinstance(block, dict) else type(block).__name__
                 raise OpamiProtectError(
                     f"Cannot protect a content block of type {kind!r}; refusing to send it to "
-                    "the model. Pass allow_unprotected_blocks=True to let such blocks through unbadged."
+                    "the model. Pass allow_unprotected_blocks=True to let such blocks "
+                    "through unbadged."
                 )
     return slots
 
@@ -172,7 +186,11 @@ def _ai_slots(content: Any) -> list[tuple[_Path, str]]:
             if isinstance(block, str):
                 if block.strip():
                     slots.append(((j,), block))
-            elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
+            elif (
+                isinstance(block, dict)
+                and block.get("type") in _TEXT_TYPES
+                and isinstance(block.get("text"), str)
+            ):
                 slots += _text_block_slots(j, block)
             elif isinstance(block, dict):
                 for key in _ARGS_KEYS:
@@ -261,19 +279,30 @@ class OpamiProtectMiddleware(AgentMiddleware):
             if isinstance(m, AIMessage):
                 slots += [((i, "content", p), t) for p, t in _ai_slots(m.content)]
                 for k, call in enumerate(m.tool_calls):
-                    slots += [((i, "tool_calls", p), t) for p, t in _leaves(call.get("args"), (k, "args"))]
+                    slots += [
+                        ((i, "tool_calls", p), t) for p, t in _leaves(call.get("args"), (k, "args"))
+                    ]
             elif isinstance(m, SystemMessage):
                 continue  # the system prompt is not changed
             elif isinstance(m, HumanMessage) or (isinstance(m, ChatMessage) and m.role == "user"):
                 if self._apply_to_input:
-                    slots += [((i, "content", p), t) for p, t in _input_slots(m.content, self._allow_unprotected)]
+                    slots += [
+                        ((i, "content", p), t)
+                        for p, t in _input_slots(m.content, self._allow_unprotected)
+                    ]
             elif isinstance(m, (ToolMessage, FunctionMessage)):
                 if self._apply_to_tool_results:
-                    slots += [((i, "content", p), t) for p, t in _input_slots(m.content, self._allow_unprotected)]
+                    slots += [
+                        ((i, "content", p), t)
+                        for p, t in _input_slots(m.content, self._allow_unprotected)
+                    ]
             else:
                 # Any other message (ChatMessage with another role, a custom type)
                 # reaches the model too, so it is always protected.
-                slots += [((i, "content", p), t) for p, t in _input_slots(m.content, self._allow_unprotected)]
+                slots += [
+                    ((i, "content", p), t)
+                    for p, t in _input_slots(m.content, self._allow_unprotected)
+                ]
         return slots
 
     @staticmethod
@@ -319,7 +348,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
                 "messages to the model."
             )
         placeholders, renames = self._merge(placeholders, result.placeholders)
-        for n, part in zip(batch, parts):
+        for n, part in zip(batch, parts, strict=False):
             badged[n] = _replace_all(part, renames)
         return placeholders
 
@@ -329,7 +358,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
     ) -> ModelRequest:
         fields: dict[tuple[int, str], Any] = {}
         messages = request.messages
-        for ((i, field, path), _text), new in zip(slots, badged):
+        for ((i, field, path), _text), new in zip(slots, badged, strict=False):
             key = (i, field)
             if key not in fields:
                 fields[key] = getattr(messages[i], field)

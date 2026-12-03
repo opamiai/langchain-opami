@@ -48,7 +48,13 @@ def _detect(request: httpx.Request, calls: list[dict[str, Any]]) -> httpx.Respon
             )
         entity_id = f"e{list(names).index(key) + 1}"
         detections.append(
-            {"text": real, "type": label.lower(), "start": start, "end": end, "entity_id": entity_id}
+            {
+                "text": real,
+                "type": label.lower(),
+                "start": start,
+                "end": end,
+                "entity_id": entity_id,
+            }
         )
         pieces += [text[pos:start], names[key]]
         pos = end
@@ -90,7 +96,9 @@ class ScriptedChatModel(BaseChatModel):
         return "scripted"
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[no-untyped-def]
-        self.seen.append(json.dumps([m.model_dump() for m in messages], default=str, ensure_ascii=False))
+        self.seen.append(
+            json.dumps([m.model_dump() for m in messages], default=str, ensure_ascii=False)
+        )
         reply = self.replies.pop(0)
         return ChatResult(generations=[ChatGeneration(message=reply)])
 

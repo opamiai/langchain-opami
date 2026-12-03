@@ -142,7 +142,9 @@ def test_placeholder_map_does_not_leak_into_a_second_run(client):
 def test_refuses_to_send_when_message_boundaries_are_lost():
     class Client:
         def protect(self, text: str, **options: Any) -> Any:
-            return SimpleNamespace(text=re.sub(r"\n\[\[opami-\w+\]\]\n", " ", text), placeholders=[])
+            return SimpleNamespace(
+                text=re.sub(r"\n\[\[opami-\w+\]\]\n", " ", text), placeholders=[]
+            )
 
     model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(Client())])  # type: ignore[arg-type]
@@ -212,7 +214,9 @@ def test_unknown_block_raises_before_the_model_call(client, block):
 
 def test_unknown_block_passes_when_explicitly_allowed(client):
     model = ScriptedChatModel(replies=[AIMessage(content="ok")])
-    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client, allow_unprotected_blocks=True)])
+    agent = create_agent(
+        model, middleware=[OpamiProtectMiddleware(client, allow_unprotected_blocks=True)]
+    )
     block = {"type": "file", "base64": "QQ==", "mime_type": "text/plain"}
     message = HumanMessage(content=[{"type": "text", "text": TICKET}, block])
 
@@ -245,7 +249,9 @@ def test_same_thread_follow_up_sends_only_badged_text(client, api_calls):
             AIMessage(content="[PERSON_1] is now with [PERSON_2]."),
         ]
     )
-    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)], checkpointer=InMemorySaver())
+    agent = create_agent(
+        model, middleware=[OpamiProtectMiddleware(client)], checkpointer=InMemorySaver()
+    )
 
     ask(agent, TICKET, thread="same")
     second = ask(agent, "Bruno Costa takes over from Ana Silva.", thread="same")
@@ -275,7 +281,9 @@ def test_long_conversation_is_protected_in_batches(client, api_calls):
         HumanMessage(content=f"Bruno Costa {filler}"),
         HumanMessage(content=f"Marta Reis {filler} Ana Silva"),
     ]
-    model = ScriptedChatModel(replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")])
+    model = ScriptedChatModel(
+        replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")]
+    )
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
 
     result = agent.invoke({"messages": messages})

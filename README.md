@@ -124,8 +124,8 @@ more text each turn, so long agent threads cost more per turn.
 ## Develop
 
 ```bash
-pip install ".[test]"
-pytest
+uv sync
+uv run pytest
 ```
 
 Tests use a mocked Opami API and a mocked chat model. They need no keys.
