@@ -147,3 +147,67 @@ def test_refuses_to_send_when_message_boundaries_are_lost():
     with pytest.raises(OpamiProtectError):
         agent.invoke({"messages": [message]})
     assert model.seen == []
+
+
+def test_text_plain_block_reaches_the_model_badged(client):
+    model = ScriptedChatModel(replies=[AIMessage(content="Noted, [PERSON_1].")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": "Please read this."},
+            {"type": "text-plain", "text": TICKET, "mime_type": "text/plain"},
+        ]
+    )
+
+    result = agent.invoke({"messages": [message]}, {"configurable": {"thread_id": "tp"}})
+
+    assert "[PERSON_1]" in model.seen[0] and "[EMAIL_1]" in model.seen[0]
+    assert not any(real in model.seen[0] for real in REAL)
+    assert result["messages"][-1].content == "Noted, Ana Silva."
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "file", "base64": "QW5hIFNpbHZh", "mime_type": "text/plain"},
+        {"type": "document", "source": {"type": "text", "data": TICKET}},
+        {"type": "non_standard", "value": {"text": TICKET}},
+    ],
+)
+def test_unknown_block_raises_before_the_model_call(client, block):
+    model = ScriptedChatModel(replies=[AIMessage(content="never sent")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+    message = HumanMessage(content=[{"type": "text", "text": "hi"}, block])
+
+    with pytest.raises(OpamiProtectError):
+        agent.invoke({"messages": [message]}, {"configurable": {"thread_id": "ub"}})
+
+    assert model.seen == []
+
+
+def test_unknown_block_passes_when_explicitly_allowed(client):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client, allow_unprotected_blocks=True)])
+    block = {"type": "file", "base64": "QQ==", "mime_type": "text/plain"}
+    message = HumanMessage(content=[{"type": "text", "text": TICKET}, block])
+
+    agent.invoke({"messages": [message]}, {"configurable": {"thread_id": "ap"}})
+
+    assert len(model.seen) == 1
+
+
+def test_multi_paragraph_message_is_protected(client, api_calls):
+    model = ScriptedChatModel(replies=[AIMessage(content="Dear [PERSON_1] and [PERSON_2].")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": "Hello,\n\nAna Silva here.\n\n\nThanks,\n\nBruno Costa"},
+            {"type": "text", "text": "Second block.\n\nMarta Reis"},
+        ]
+    )
+
+    result = agent.invoke({"messages": [message]}, {"configurable": {"thread_id": "mp"}})
+
+    assert len(api_calls) == 1
+    assert not any(real in model.seen[0] for real in REAL)
+    assert "Ana Silva" in result["messages"][-1].content

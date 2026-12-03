@@ -6,6 +6,7 @@ stays in the text, and the rest of the text can still identify a person.
 
 import dataclasses
 import re
+import secrets
 from collections.abc import Callable
 from typing import Annotated, Any, NotRequired
 
@@ -60,7 +61,7 @@ def _map_content(content: Any, fn: Callable[[str], str]) -> Any:
     for block in content:
         if isinstance(block, str):
             blocks.append(fn(block))
-        elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+        elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
             blocks.append({**block, "text": fn(block["text"])})
         elif isinstance(block, dict) and isinstance(block.get("input"), dict):
             blocks.append({**block, "input": _map_value(block["input"], fn)})
@@ -69,22 +70,32 @@ def _map_content(content: Any, fn: Callable[[str], str]) -> Any:
     return blocks
 
 
-def _text_slots(content: Any) -> list[tuple[int | None, str]]:
-    """The (block index, text) pairs of a content that should be protected."""
+def _text_slots(content: Any, allow_unprotected: bool = False) -> list[tuple[int | None, str]]:
+    """The (block index, text) pairs of a content that should be protected.
+
+    Text blocks (``text``, ``text-plain``) and plain strings are protected and media
+    blocks pass through. Any other block could carry text that would reach the model
+    unbadged, so it raises OpamiProtectError unless ``allow_unprotected`` is set.
+    """
     if isinstance(content, str):
         return [(None, content)] if content.strip() else []
     slots: list[tuple[int | None, str]] = []
     if isinstance(content, list):
         for j, block in enumerate(content):
-            if isinstance(block, str) and block.strip():
-                slots.append((j, block))
-            elif (
-                isinstance(block, dict)
-                and block.get("type") == "text"
-                and isinstance(block.get("text"), str)
-                and block["text"].strip()
-            ):
-                slots.append((j, block["text"]))
+            if isinstance(block, str):
+                if block.strip():
+                    slots.append((j, block))
+            elif isinstance(block, dict) and block.get("type") in _TEXT_TYPES and isinstance(block.get("text"), str):
+                if block["text"].strip():
+                    slots.append((j, block["text"]))
+            elif isinstance(block, dict) and block.get("type") in _MEDIA_TYPES:
+                continue
+            elif not allow_unprotected:
+                kind = block.get("type") if isinstance(block, dict) else type(block).__name__
+                raise OpamiProtectError(
+                    f"Cannot protect a content block of type {kind!r}; refusing to send it to "
+                    "the model. Pass allow_unprotected_blocks=True to let such blocks through unbadged."
+                )
     return slots
 
 
@@ -122,6 +133,11 @@ class OpamiProtectMiddleware(AgentMiddleware[OpamiProtectState, Any, Any]):
             ``OpamiProtect()``, which reads ``OPAMI_API_KEY``.
         apply_to_input: Protect user (human) messages. Default True.
         apply_to_tool_results: Protect tool messages. Default True.
+        allow_unprotected_blocks: Text blocks (``text``, ``text-plain``) are
+            protected and image, audio and video blocks pass through. Any other
+            block in a user or tool message raises ``OpamiProtectError`` before
+            the model call, because it could carry real details. Set True to let
+            such blocks reach the model unbadged. Default False.
         **protect_options: Passed to ``client.protect`` on every call, for
             example ``exclude=["email"]`` or ``model=...``.
     """
@@ -134,12 +150,14 @@ class OpamiProtectMiddleware(AgentMiddleware[OpamiProtectState, Any, Any]):
         *,
         apply_to_input: bool = True,
         apply_to_tool_results: bool = True,
+        allow_unprotected_blocks: bool = False,
         **protect_options: Any,
     ) -> None:
         super().__init__()
         self._client = client if client is not None else OpamiProtect()
         self._apply_to_input = apply_to_input
         self._apply_to_tool_results = apply_to_tool_results
+        self._allow_unprotected = allow_unprotected_blocks
         self._options = dict(protect_options)
 
     # Run boundaries: the map exists for one run only.
@@ -169,11 +187,16 @@ class OpamiProtectMiddleware(AgentMiddleware[OpamiProtectState, Any, Any]):
         ]
         slots: list[tuple[int, int | None, str]] = []
         for i in pending:
-            for index, text in _text_slots(messages[i].content):
+            for index, text in _text_slots(messages[i].content, self._allow_unprotected):
                 slots.append((i, index, text))
         if slots:
-            result = self._client.protect(_SEPARATOR.join(s[2] for s in slots), **self._options)
-            parts = result.text.split(_SEPARATOR)
+            texts = [s[2] for s in slots]
+            while True:  # a random delimiter that appears in none of the texts
+                separator = f"\n[[opami-{secrets.token_hex(8)}]]\n"
+                if not any(separator in t for t in texts):
+                    break
+            result = self._client.protect(separator.join(texts), **self._options)
+            parts = result.text.split(separator)
             if len(parts) != len(slots):
                 raise OpamiProtectError(
                     "Opami Protect changed the message boundaries; refusing to send the "
