@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, ChatMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from opami_protect import Placeholder
 from pydantic import BaseModel, field_validator
 
 from langchain_opami import OpamiProtectError, OpamiProtectMiddleware
@@ -21,6 +23,9 @@ from langchain_opami.middleware import (
     MAX_CHARS,
     REFUSED_OPTION_REASONS,
     REFUSED_OPTIONS,
+    _badge_type,
+    _conflicting_reuses,
+    _replace_all,
     _restore_structured,
 )
 
@@ -305,7 +310,112 @@ def test_long_conversation_is_protected_in_batches(client, api_calls):
     assert "[PERSON_1] xxx" in sent
     assert "[PERSON_1_r2] xxx" in sent
     assert "[PERSON_1_r3] xxx" in sent
+    # Ana in batch 3 reuses her badge from batch 1; Marta is renamed.
+    assert json.loads(sent)[2]["content"].endswith("[PERSON_1]")
+    assert "[PERSON_2]" not in sent
+    assert json.loads(sent)[2]["content"].startswith("[PERSON_1_r3] ")
     assert result["messages"][-1].content == "Ana Silva, Bruno Costa, Marta Reis."
+
+
+def test_same_detail_keeps_its_badge_across_batches(client, api_calls):
+    filler = "x" * 12_000
+    messages = [
+        HumanMessage(content=f"Ana Silva {filler}"),
+        HumanMessage(content=f"Bruno Costa {'x' * 6_000} Ana Silva {'x' * 6_000}"),
+    ]
+    reply = "[PERSON_1] and [PERSON_1_r2]."
+    for run in ("invoke", "ainvoke"):
+        model = ScriptedChatModel(replies=[AIMessage(content=reply)])
+        agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+        if run == "invoke":
+            result = agent.invoke({"messages": messages})
+        else:
+            result = asyncio.run(agent.ainvoke({"messages": messages}))
+        sent = json.loads(model.seen[0])
+        assert not any(real in model.seen[0] for real in REAL)
+        assert sent[0]["content"].startswith("[PERSON_1] ")
+        assert sent[1]["content"].startswith("[PERSON_1_r2] ")
+        assert "[PERSON_1] xxx" in sent[1]["content"]
+        assert "[PERSON_2]" not in model.seen[0]
+        assert result["messages"][-1].content == "Ana Silva and Bruno Costa."
+    assert len(api_calls) == 4
+
+
+def _ph(name: str, text: str) -> Placeholder:
+    return Placeholder(placeholder=name, entity_id="e", type=_badge_type(name).lower(), text=text)
+
+
+def _entries(**kw: str) -> list[dict[str, str]]:
+    return [
+        {"placeholder": k, "entity_id": "e", "type": "person", "text": v} for k, v in kw.items()
+    ]
+
+
+def _pairs(merged: list[dict[str, str]]) -> dict[str, str]:
+    return {e["placeholder"]: e["text"] for e in merged}
+
+
+def test_merge_reuses_badge_for_same_detail():  # U1
+    existing = _entries(**{"[PERSON_1]": "Ana Silva"})
+    merged, renames = OpamiProtectMiddleware._merge(
+        existing, [_ph("[PERSON_1]", "Bruno Costa"), _ph("[PERSON_2]", "Ana Silva")]
+    )
+    assert renames == {"[PERSON_1]": "[PERSON_1_r2]", "[PERSON_2]": "[PERSON_1]"}
+    assert _pairs(merged) == {"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Bruno Costa"}
+    assert _replace_all("[PERSON_1] met [PERSON_2]", renames) == "[PERSON_1_r2] met [PERSON_1]"
+
+
+def test_merge_reuse_without_clash():  # U2
+    existing = _entries(**{"[PERSON_1]": "Ana Silva", "[PERSON_2]": "Bruno Costa"})
+    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[PERSON_1]", "Bruno Costa")])
+    assert renames == {"[PERSON_1]": "[PERSON_2]"}
+    assert merged == existing
+
+
+def test_merge_does_not_reuse_across_types():  # U3
+    existing = _entries(**{"[ORGANIZATION_1]": "Lusomar"})
+    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[LOCATION_1]", "Lusomar")])
+    assert renames == {}
+    assert _pairs(merged) == {"[ORGANIZATION_1]": "Lusomar", "[LOCATION_1]": "Lusomar"}
+
+
+def test_merge_reuses_badge_with_r_suffix():  # U4
+    existing = _entries(**{"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Bruno Costa"})
+    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[PERSON_3]", "Bruno Costa")])
+    assert renames == {"[PERSON_3]": "[PERSON_1_r2]"}
+    assert merged == existing
+
+
+def test_merge_reuses_the_earliest_entry():  # U5
+    existing = _entries(**{"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Ana Silva"})
+    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[PERSON_4]", "Ana Silva")])
+    assert renames == {"[PERSON_4]": "[PERSON_1]"}
+    assert merged == existing
+
+
+def test_merge_first_entry_per_name_wins():
+    existing = _entries(**{"[PERSON_1]": "Ana Silva"})
+    new = [_ph("[PERSON_1]", "Bruno Costa"), _ph("[PERSON_1]", "Marta Reis")]
+    merged, renames = OpamiProtectMiddleware._merge(existing, new)
+    assert renames == {"[PERSON_1]": "[PERSON_1_r2]"}
+    assert _pairs(merged) == {"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Bruno Costa"}
+
+
+def test_badge_type():  # U6
+    assert _badge_type("[PERSON_1]") == "PERSON"
+    assert _badge_type("[PERSON_1_r2]") == "PERSON"
+    assert _badge_type("[CREDIT_CARD_1]") == "CREDIT_CARD"
+    assert _badge_type("PERSON_1") == "PERSON"
+    assert _badge_type("[EMAIL]") == "EMAIL"
+
+
+def test_conflicting_reuses_guard():  # U7
+    first = {"[PERSON_1]": "Ana", "[PERSON_2]": "Bruno"}
+    assert _conflicting_reuses(first, {"[PERSON_2]": "[PERSON_1]"}, ["[PERSON_2]"]) == {
+        "[PERSON_2]"
+    }
+    swap = {"[PERSON_1]": "[PERSON_1_r2]", "[PERSON_2]": "[PERSON_1]"}
+    assert _conflicting_reuses(first, swap, ["[PERSON_2]"]) == set()
 
 
 def test_batches_fill_up_to_the_limit(client, api_calls):

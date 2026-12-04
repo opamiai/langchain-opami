@@ -87,7 +87,8 @@ has no restore.)
   batch is one billed call. A detail cut across a split point may be missed
   (pseudonymisation, not anonymity). Each call numbers placeholders from 1, so a
   name that means a different detail in a later call is renamed, for example
-  `[PERSON_1_r2]`: every name the model sees means one detail.
+  `[PERSON_1_r2]`: every name the model sees means one detail. The same detail keeps its badge across batches: if a later batch
+  finds a detail already badged with the same type, it reuses that badge.
 
 ### What is protected, and what fails closed
 
