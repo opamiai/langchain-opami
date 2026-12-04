@@ -27,8 +27,7 @@ from langchain_core.messages import (
 from opami_protect import OpamiProtect, Placeholder, restore
 from pydantic import BaseModel
 
-# The most characters the API takes in one call.
-MAX_CHARS = 20_000
+from langchain_opami._split import MAX_CHARS, OpamiProtectError, split_text
 
 # Protect options the middleware cannot honour, with the reason for each. Same set
 # as REFUSED_OPTIONS in langchain-opami-js (src/index.js), in Python spelling.
@@ -55,10 +54,6 @@ _ARGS_KEYS = ("input", "args")
 # Where a text sits: (message index, field, path inside that field).
 _Path = tuple[str | int, ...]
 _Slot = tuple[int, str, _Path]
-
-
-class OpamiProtectError(RuntimeError):
-    """Raised when the middleware cannot guarantee that only badged text is sent."""
 
 
 def _replace_all(text: str, mapping: dict[str, str]) -> str:
@@ -352,8 +347,9 @@ class OpamiProtectMiddleware(AgentMiddleware):
     @staticmethod
     def _batches(texts: list[str]) -> tuple[str, list[list[int]]]:
         """A delimiter found in none of the texts, and the texts' indexes grouped
-        into batches of at most MAX_CHARS characters, delimiters included. A text
-        is never split; one longer than MAX_CHARS raises OpamiProtectError."""
+        into batches of at most MAX_CHARS characters, delimiters included. The texts
+        are the pieces made by split_text, so none is over MAX_CHARS; the check below
+        stays as defence."""
         for t in texts:
             if len(t) > MAX_CHARS:
                 raise OpamiProtectError(
@@ -374,6 +370,31 @@ class OpamiProtectMiddleware(AgentMiddleware):
                 batches.append([n])
                 size = len(t)
         return separator, batches
+
+    @staticmethod
+    def _pieces(texts: list[str]) -> tuple[list[str], list[list[tuple[int | None, str]]]]:
+        """Split every slot text. Returns the pieces to send (``""`` is never sent), and
+        for each slot its ``(piece index or None, separator)`` pairs for rejoining."""
+        pieces: list[str] = []
+        layout: list[list[tuple[int | None, str]]] = []
+        for text in texts:
+            parts: list[tuple[int | None, str]] = []
+            for piece, sep in split_text(text):
+                if piece:
+                    parts.append((len(pieces), sep))
+                    pieces.append(piece)
+                else:
+                    parts.append((None, sep))
+            layout.append(parts)
+        return pieces, layout
+
+    @staticmethod
+    def _rejoin(layout: list[list[tuple[int | None, str]]], badged: list[str | None]) -> list[str]:
+        """One badged text per slot: the badged pieces with their verbatim separators."""
+        return [
+            "".join(("" if n is None else badged[n] or "") + sep for n, sep in parts)
+            for parts in layout
+        ]
 
     # 2. Badge the request with one batch result at a time.
 
@@ -398,7 +419,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
 
     @staticmethod
     def _badged_request(
-        request: ModelRequest, slots: list[tuple[_Slot, str]], badged: list[str | None]
+        request: ModelRequest, slots: list[tuple[_Slot, str]], badged: list[str]
     ) -> ModelRequest:
         fields: dict[tuple[int, str], Any] = {}
         messages = request.messages
@@ -406,7 +427,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
             key = (i, field)
             if key not in fields:
                 fields[key] = getattr(messages[i], field)
-            fields[key] = _set_in(fields[key], path, new)  # type: ignore[arg-type]
+            fields[key] = _set_in(fields[key], path, new)
         updates: dict[int, dict[str, Any]] = {}
         for (i, field), value in fields.items():
             updates.setdefault(i, {})[field] = value
@@ -454,14 +475,14 @@ class OpamiProtectMiddleware(AgentMiddleware):
         slots = self._slots(request.messages)
         if not slots:
             return handler(request)
-        texts = [t for _slot, t in slots]
+        texts, layout = self._pieces([t for _slot, t in slots])
         separator, batches = self._batches(texts)
         placeholders: list[dict[str, str]] = []
         badged: list[str | None] = [None] * len(texts)
         for batch in batches:
             result = self._client.protect(separator.join(texts[n] for n in batch), **self._options)
             placeholders = self._apply(separator, batch, result, placeholders, badged)
-        response = handler(self._badged_request(request, slots, badged))
+        response = handler(self._badged_request(request, slots, self._rejoin(layout, badged)))
         return self._restored(response, placeholders)
 
     async def awrap_model_call(
@@ -472,7 +493,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
         slots = self._slots(request.messages)
         if not slots:
             return await handler(request)
-        texts = [t for _slot, t in slots]
+        texts, layout = self._pieces([t for _slot, t in slots])
         separator, batches = self._batches(texts)
         placeholders: list[dict[str, str]] = []
         badged: list[str | None] = [None] * len(texts)
@@ -483,7 +504,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
             else:
                 result = await asyncio.to_thread(self._client.protect, joined, **self._options)
             placeholders = self._apply(separator, batch, result, placeholders, badged)
-        response = await handler(self._badged_request(request, slots, badged))
+        response = await handler(self._badged_request(request, slots, self._rejoin(layout, badged)))
         return self._restored(response, placeholders)
 
     @staticmethod

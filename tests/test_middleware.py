@@ -11,7 +11,7 @@ from conftest import ScriptedChatModel
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelResponse
 from langchain.agents.structured_output import ToolStrategy
-from langchain_core.messages import AIMessage, ChatMessage, HumanMessage
+from langchain_core.messages import AIMessage, ChatMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel, field_validator
@@ -321,14 +321,105 @@ def test_batches_fill_up_to_the_limit(client, api_calls):
     assert result["messages"][-1].content == "ok Ana Silva"
 
 
-def test_single_text_over_the_limit_raises_before_the_model_call(client, api_calls):
+def _long_tool_conversation() -> tuple[list[Any], str]:
+    """A tool message of 45,000 characters: three paragraphs, one name each."""
+
+    def paragraph(name: str, size: int) -> str:
+        head = f"{name} "
+        words = ("lorem " * size)[: size - len(head)].rstrip()
+        return (head + words).ljust(size, "x")
+
+    text = "\n\n".join(
+        [
+            paragraph("Ana Silva", 14_998),
+            paragraph("Bruno Costa", 14_998),
+            paragraph("Marta Reis", 15_000),
+        ]
+    )
+    assert len(text) == 45_000 + 0 and text.count("\n\n") == 2
+    messages = [
+        HumanMessage(content="Read the file."),
+        AIMessage(content="", tool_calls=[{"name": "read", "args": {}, "id": "c1"}]),
+        ToolMessage(content=text, tool_call_id="c1"),
+    ]
+    return messages, text
+
+
+def _check_long_tool_result(model, api_calls, result) -> None:
+    assert len(model.seen) == 1
+    assert len(api_calls) == 3
+    for call in api_calls:
+        sent_text = call["text"]
+        assert len(sent_text) <= MAX_CHARS
+        assert "\n\n" not in sent_text
+        assert sent_text == sent_text.strip()
+    sent = model.seen[0]
+    assert not any(real in sent for real in REAL)
+    assert sent.count("\\n\\n") == 2  # the dump escapes newlines; both split points kept
+    for name in ("[PERSON_1]", "[PERSON_1_r2]", "[PERSON_1_r3]"):
+        assert name in sent
+    assert result["messages"][-1].content == "Ana Silva, Bruno Costa, Marta Reis."
+
+
+def test_single_long_text_is_split_protected_and_rejoined(client, api_calls):
+    messages, _text = _long_tool_conversation()
+    model = ScriptedChatModel(
+        replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")]
+    )
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+
+    result = agent.invoke({"messages": messages})
+
+    _check_long_tool_result(model, api_calls, result)
+
+
+def test_single_long_text_through_ainvoke(client, api_calls):
+    messages, _text = _long_tool_conversation()
+    model = ScriptedChatModel(
+        replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")]
+    )
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+
+    result = asyncio.run(agent.ainvoke({"messages": messages}))
+
+    _check_long_tool_result(model, api_calls, result)
+
+
+def test_error_on_a_later_piece_sends_nothing_to_the_model(client, api_calls):
+    class Boom(Exception):
+        pass
+
+    class FailsSecond:
+        def protect(self, text: str, **options: Any) -> Any:
+            if len(api_calls) == 1:
+                api_calls.append({"text": text})
+                raise Boom("second call failed")
+            return client.protect(text, **options)
+
+    messages, _text = _long_tool_conversation()
+    model = ScriptedChatModel(replies=[AIMessage(content="never sent")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(FailsSecond())])  # type: ignore[arg-type]
+
+    with pytest.raises(Boom):
+        agent.invoke({"messages": messages})
+
+    assert model.seen == []
+    assert len(api_calls) == 2  # the first batch was already sent
+
+
+def test_unsplittable_run_raises_fixed_message_before_any_call(client, api_calls):
     model = ScriptedChatModel(replies=[AIMessage(content="never sent")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
-    text = "Ana Silva " + "z" * MAX_CHARS
+    text = "Ana Silva " + "z" * 20_001
 
-    with pytest.raises(OpamiProtectError, match="20000"):
+    with pytest.raises(OpamiProtectError) as err:
         agent.invoke({"messages": [HumanMessage(content=text)]})
 
+    assert str(err.value) == (
+        "A message text has more than 20,000 characters with no whitespace, so it cannot be "
+        "split for Opami Protect. Refusing to send it to the model."
+    )
+    assert "Ana Silva" not in str(err.value)
     assert model.seen == []
     assert api_calls == []
 

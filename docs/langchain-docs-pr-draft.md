@@ -24,7 +24,7 @@ the model with Opami Protect and puts it back in the answer:
 - The placeholder map lives only inside one model call; it is never stored in
   state or a checkpoint. A follow-up on the same thread is protected again from
   scratch, earlier AI answers included.
-- Conversations over 20,000 characters are protected in several calls.
+- Conversations and single messages over 20,000 characters are protected in several calls.
 - `text` and `text-plain` blocks (with their `title` and `context`) are
   protected; image, audio and video pass through, so text inside media is not
   protected. Any other block raises before the model call unless
