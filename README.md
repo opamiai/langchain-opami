@@ -128,6 +128,9 @@ costs one call per 20,000 characters on every model call.
 - The restore is an exact match: the model must keep placeholders as written.
 - Under `ainvoke`, a sync `OpamiProtect` client runs in a worker thread; an
   `AsyncOpamiProtect` client is awaited.
+<!-- r63-live-check -->
+- Batch separator not yet checked against the live API.
+<!-- /r63-live-check -->
 
 ## Develop
 
@@ -137,5 +140,7 @@ uv run pytest
 ```
 
 Tests use a mocked Opami API and a mocked chat model. They need no keys.
+
+`scripts/live_separator_check.py` is a manual check against the live API with a real key, run before a release, and not part of the tests (it costs 20 calls).
 
 Licence: MIT.
