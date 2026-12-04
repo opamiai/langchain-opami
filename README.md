@@ -130,7 +130,7 @@ costs one call per 20,000 characters on every model call.
 - Under `ainvoke`, a sync `OpamiProtect` client runs in a worker thread; an
   `AsyncOpamiProtect` client is awaited.
 <!-- r63-live-check -->
-- Batch separator not yet checked against the live API.
+- Batch separator not yet checked against the live API. Texts are joined with the fixed line `§§ message break §§`; a message that contains that line is refused.
 <!-- /r63-live-check -->
 
 ## Develop

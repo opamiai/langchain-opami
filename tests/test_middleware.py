@@ -20,6 +20,7 @@ from pydantic import BaseModel, field_validator
 
 from langchain_opami import OpamiProtectError, OpamiProtectMiddleware
 from langchain_opami.middleware import (
+    BATCH_SEPARATOR,
     MAX_CHARS,
     REFUSED_OPTION_REASONS,
     REFUSED_OPTIONS,
@@ -156,9 +157,7 @@ def test_placeholder_map_does_not_leak_into_a_second_run(client):
 def test_refuses_to_send_when_message_boundaries_are_lost():
     class Client:
         def protect(self, text: str, **options: Any) -> Any:
-            return SimpleNamespace(
-                text=re.sub(r"\n\[\[opami-\w+\]\]\n", " ", text), placeholders=[]
-            )
+            return SimpleNamespace(text=text.replace(BATCH_SEPARATOR, " "), placeholders=[])
 
     model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(Client())])  # type: ignore[arg-type]
@@ -721,3 +720,95 @@ def test_nested_types_are_kept():
         assert type(out) is type(obj)
         assert type(out.inner) is type(obj.inner)
         assert out.name == "Ana Silva" and "[PERSON_" not in repr(out)
+
+
+# --- T-116: the batch separator the live model never tags -----------------------------
+
+# Offsets from the live run (task 716): the SB-3 ticket is 193 code points, and the
+# old "\n[[opami-<hex16>]]\n" separator was badged at 196-218 (the "opami-<hex>" part).
+LIVE_TICKET_LEN = 193
+LIVE_SPAN = (196, 218)
+
+
+def _live_detection_stub(seen: list[str]) -> Any:
+    class Client:
+        def protect(self, text: str, **options: Any) -> Any:
+            seen.append(text)
+            return SimpleNamespace(text=text, placeholders=[])
+
+    return Client()
+
+
+def test_old_style_separator_overlaps_the_live_detection():
+    old = "\n[[opami-0123456789abcdef]]\n"
+    start = LIVE_TICKET_LEN
+    assert (start + old.index("opami-"), start + old.index("]]")) == LIVE_SPAN
+    assert start < LIVE_SPAN[1] and LIVE_SPAN[0] < start + len(old)  # overlaps
+    # The new separator is not that shape.
+    assert "[[" not in BATCH_SEPARATOR and "]]" not in BATCH_SEPARATOR
+
+
+def test_separator_has_no_digit_hex_run_or_brand_word():
+    assert not any(c.isdigit() for c in BATCH_SEPARATOR)
+    assert not re.search(r"[a-fA-F]{6,}", BATCH_SEPARATOR)
+    assert "opami" not in BATCH_SEPARATOR.lower()
+    assert BATCH_SEPARATOR == "\n§§ message break §§\n"
+
+
+def test_batches_use_the_fixed_separator():
+    separator, batches = OpamiProtectMiddleware._batches(["a", "b", "c"])
+    assert separator == BATCH_SEPARATOR
+    assert batches == [[0, 1, 2]]
+
+
+def test_text_containing_the_separator_is_refused_before_any_call():
+    seen: list[str] = []
+    model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
+    agent = create_agent(
+        model,
+        middleware=[OpamiProtectMiddleware(_live_detection_stub(seen))],  # type: ignore[arg-type]
+    )
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": "one"},
+            {"type": "text", "text": f"two{BATCH_SEPARATOR}three"},
+        ]
+    )
+
+    with pytest.raises(OpamiProtectError):
+        agent.invoke({"messages": [message]})
+    assert seen == []
+    assert model.seen == []
+
+
+def test_batching_and_split_back_round_trip_with_the_new_separator():
+    seen: list[str] = []
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")])
+    agent = create_agent(
+        model,
+        middleware=[OpamiProtectMiddleware(_live_detection_stub(seen))],  # type: ignore[arg-type]
+    )
+    message = HumanMessage(
+        content=[{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
+    )
+
+    agent.invoke({"messages": [message]})
+    assert seen == [f"one{BATCH_SEPARATOR}two"]
+    assert '"text": "one"' in model.seen[0] and '"text": "two"' in model.seen[0]
+
+
+def test_detection_overlapping_the_separator_fails_closed():
+    class Client:
+        def protect(self, text: str, **options: Any) -> Any:
+            # A badge ate the separator, as the live model did to the old one.
+            return SimpleNamespace(text=text.replace(BATCH_SEPARATOR, " [ID_1] "), placeholders=[])
+
+    model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(Client())])  # type: ignore[arg-type]
+    message = HumanMessage(
+        content=[{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
+    )
+
+    with pytest.raises(OpamiProtectError):
+        agent.invoke({"messages": [message]})
+    assert model.seen == []

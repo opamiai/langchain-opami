@@ -8,7 +8,6 @@ import asyncio
 import dataclasses
 import inspect
 import re
-import secrets
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
@@ -41,6 +40,10 @@ REFUSED_OPTION_REASONS: dict[str, str] = {
     "text": "the middleware sets the text of each call itself",
 }
 REFUSED_OPTIONS: tuple[str, ...] = tuple(REFUSED_OPTION_REASONS)
+
+# Joins texts in one protect call. Fixed words only: no digit, no hex run, no brackets and
+# no brand word, because the live API badged the earlier random "[[opami-<hex>]]" line (T-116).
+BATCH_SEPARATOR = "\n§§ message break §§\n"
 
 # Block types that carry no text for the model to read; they pass through untouched.
 _MEDIA_TYPES = frozenset({"image", "image_url", "audio", "input_audio", "video"})
@@ -378,8 +381,9 @@ class OpamiProtectMiddleware(AgentMiddleware):
 
     @staticmethod
     def _batches(texts: list[str]) -> tuple[str, list[list[int]]]:
-        """A delimiter found in none of the texts, and the texts' indexes grouped
-        into batches of at most MAX_CHARS characters, delimiters included. The texts
+        """The fixed delimiter, and the texts' indexes grouped into batches of at most
+        MAX_CHARS characters, delimiters included. A text that contains the delimiter is
+        refused, since a fixed line cannot be redrawn. The texts
         are the pieces made by split_text, so none is over MAX_CHARS; the check below
         stays as defence."""
         for t in texts:
@@ -388,10 +392,12 @@ class OpamiProtectMiddleware(AgentMiddleware):
                     f"A message text is {len(t)} characters long; Opami Protect takes at most "
                     f"{MAX_CHARS} characters per call. Refusing to send it to the model."
                 )
-        while True:  # a random delimiter that appears in none of the texts
-            separator = f"\n[[opami-{secrets.token_hex(8)}]]\n"
-            if not any(separator in t for t in texts):
-                break
+        separator = BATCH_SEPARATOR
+        if any(separator in t for t in texts):
+            raise OpamiProtectError(
+                "A message text contains the line Opami Protect uses to join messages "
+                "(§§ message break §§). Refusing to send it to the model."
+            )
         batches: list[list[int]] = []
         size = 0
         for n, t in enumerate(texts):

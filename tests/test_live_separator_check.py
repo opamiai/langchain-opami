@@ -18,7 +18,7 @@ SB3_TICKET = (
     "Bruno Costa to call her. Ana also asked Marta Reis to join."
 )
 
-SEP = "\n[[opami-0123456789abcdef]]\n"
+SEP = "\n§§ message break §§\n"
 
 
 def load_script() -> ModuleType:
@@ -60,7 +60,7 @@ def test_detection_touching_the_separator_edge_passes():
 
 
 def test_altered_separator_fails():
-    altered = result("x" + SEP.replace("0123", "[ID_1]") + "y")
+    altered = result("x" + SEP.replace("message", "[ID_1]") + "y")
     assert script.check_sample(altered, SEP, SEP_START) is not None
 
 
