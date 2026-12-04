@@ -726,11 +726,15 @@ def test_nested_types_are_kept():
 
 # Offsets from the live run (task 716): the SB-3 ticket is 193 code points, and the
 # old "\n[[opami-<hex16>]]\n" separator was badged at 196-218 (the "opami-<hex>" part).
-LIVE_TICKET_LEN = 193
+LIVE_TICKET = (
+    "👋 Ana Silva from Lusomar says her tax number 123 456 789 is wrong on "
+    "invoice 2041. She wrote from ana.silva@lusomar.example and wants "
+    "Bruno Costa to call her. Ana also asked Marta Reis to join."
+)
 LIVE_SPAN = (196, 218)
 
 
-def _live_detection_stub(seen: list[str]) -> Any:
+def _echo_stub(seen: list[str]) -> Any:
     class Client:
         def protect(self, text: str, **options: Any) -> Any:
             seen.append(text)
@@ -741,9 +745,29 @@ def _live_detection_stub(seen: list[str]) -> Any:
 
 def test_old_style_separator_overlaps_the_live_detection():
     old = "\n[[opami-0123456789abcdef]]\n"
-    start = LIVE_TICKET_LEN
-    assert (start + old.index("opami-"), start + old.index("]]")) == LIVE_SPAN
-    assert start < LIVE_SPAN[1] and LIVE_SPAN[0] < start + len(old)  # overlaps
+    tool_text = '{"url": "https://example.com/tickets/2041", "status": "open"}'
+    seen: list[str] = []
+
+    class Client:
+        def protect(self, text: str, **options: Any) -> Any:
+            seen.append(text)
+            start, end = LIVE_SPAN
+            return SimpleNamespace(
+                text=text[:start] + "[ID_1]" + text[end:],
+                placeholders=[],
+                detections=[SimpleNamespace(type="id", start=start, end=end)],
+            )
+
+    joined = LIVE_TICKET + old + tool_text
+    result = Client().protect(joined)
+    assert seen == [joined]
+    start = len(LIVE_TICKET)
+    assert start == 193
+    detection = result.detections[0]
+    assert (detection.start, detection.end) == (196, 218)
+    assert joined[detection.start : detection.end] == "opami-0123456789abcdef"
+    assert start < detection.end and detection.start < start + len(old)
+    assert old not in result.text
     # The new separator is not that shape.
     assert "[[" not in BATCH_SEPARATOR and "]]" not in BATCH_SEPARATOR
 
@@ -766,7 +790,7 @@ def test_text_containing_the_separator_is_refused_before_any_call():
     model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
     agent = create_agent(
         model,
-        middleware=[OpamiProtectMiddleware(_live_detection_stub(seen))],  # type: ignore[arg-type]
+        middleware=[OpamiProtectMiddleware(_echo_stub(seen))],  # type: ignore[arg-type]
     )
     message = HumanMessage(
         content=[
@@ -786,7 +810,7 @@ def test_batching_and_split_back_round_trip_with_the_new_separator():
     model = ScriptedChatModel(replies=[AIMessage(content="ok")])
     agent = create_agent(
         model,
-        middleware=[OpamiProtectMiddleware(_live_detection_stub(seen))],  # type: ignore[arg-type]
+        middleware=[OpamiProtectMiddleware(_echo_stub(seen))],  # type: ignore[arg-type]
     )
     message = HumanMessage(
         content=[{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
