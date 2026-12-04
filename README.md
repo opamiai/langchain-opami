@@ -70,6 +70,9 @@ has no restore.)
 - The AI message in the model's response is restored with
   `restore(text, placeholders)`, on its text and its tool-call arguments, before
   the agent, its tools or the caller see it.
+- Typed structured output (`structured_response` from a Pydantic model or a
+  dataclass in `response_format`) is restored too, and stays badged if its class
+  rejects the real values.
 - The placeholder map exists only inside that one model call. It is never put in
   agent state, a store, a log or a checkpoint, and nothing is kept on the
   middleware object or shared between calls, runs or threads. A follow-up on the
@@ -116,8 +119,6 @@ more text each turn, so long agent threads cost more per turn.
 - Only the agent's own model call is protected. Middleware that calls a model
   of its own (summarization, for example) sends the real text to that model.
 - The restore is an exact match: the model must keep placeholders as written.
-- Structured output is restored when it is a dict, list or string; a Pydantic
-  object from `response_format` is returned as the model wrote it.
 - Under `ainvoke`, a sync `OpamiProtect` client runs in a worker thread; an
   `AsyncOpamiProtect` client is awaited.
 

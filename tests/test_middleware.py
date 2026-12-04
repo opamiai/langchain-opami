@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -8,12 +9,20 @@ from typing import Any
 import pytest
 from conftest import ScriptedChatModel
 from langchain.agents import create_agent
+from langchain.agents.middleware.types import ModelResponse
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, ChatMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import BaseModel, field_validator
 
 from langchain_opami import OpamiProtectError, OpamiProtectMiddleware
-from langchain_opami.middleware import MAX_CHARS, REFUSED_OPTION_REASONS, REFUSED_OPTIONS
+from langchain_opami.middleware import (
+    MAX_CHARS,
+    REFUSED_OPTION_REASONS,
+    REFUSED_OPTIONS,
+    _restore_structured,
+)
 
 TICKET = "Ana Silva wrote from ana.silva@lusomar.example about invoice 2041."
 REAL = ["Ana Silva", "ana.silva@lusomar.example", "Bruno Costa", "Marta Reis"]
@@ -388,3 +397,126 @@ def test_refused_options_match_js_twin_source():
     assert found, "REFUSED_OPTIONS not found in src/index.js"
     names = re.findall(r"[\"']([^\"']+)[\"']", found.group(1))
     assert set(REFUSED_OPTIONS) == {_snake(n) for n in names}
+
+
+# Typed structured output.
+
+
+@dataclass
+class Address:
+    city: str
+
+
+class PModel(BaseModel):
+    name: str
+    email: str
+
+
+@dataclass
+class DModel:
+    name: str
+    email: str
+
+
+@dataclass(frozen=True)
+class Frozen:
+    name: str
+    note: str = field(init=False, default="")
+
+
+@dataclass
+class Outer:
+    name: str
+    inner: Address
+
+
+class Strict(BaseModel):
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def no_spaces(cls, v: str) -> str:
+        if " " in v:
+            raise ValueError("no spaces")
+        return v
+
+
+class Nested(BaseModel):
+    name: str
+    inner: PModel
+
+
+def _structured_reply(name: str, args: dict[str, Any]) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": "c1"}])
+
+
+@pytest.mark.parametrize("schema", [PModel, DModel])
+def test_typed_structured_response_is_restored(client, schema):
+    model = ScriptedChatModel(
+        replies=[_structured_reply(schema.__name__, {"name": "[PERSON_1]", "email": "[EMAIL_1]"})]
+    )
+    agent = create_agent(
+        model, response_format=ToolStrategy(schema), middleware=[OpamiProtectMiddleware(client)]
+    )
+
+    result = ask(agent, TICKET)
+
+    structured = result["structured_response"]
+    assert type(structured) is schema
+    assert structured.name == "Ana Silva"
+    assert structured.email == "ana.silva@lusomar.example"
+    args = next(m for m in result["messages"] if getattr(m, "tool_calls", None)).tool_calls[0][
+        "args"
+    ]
+    assert args == {"name": "Ana Silva", "email": "ana.silva@lusomar.example"}
+    assert "[PERSON_" not in repr(structured) and "[EMAIL_" not in repr(structured)
+    assert "[PERSON_" not in repr(args) and "[EMAIL_" not in repr(args)
+    assert not any(real in model.seen[0] for real in REAL)
+
+
+def test_frozen_dataclass_with_init_false_field_is_restored():
+    placeholders = [
+        {"placeholder": "[PERSON_1]", "entity_id": "e1", "type": "person", "text": "Ana Silva"}
+    ]
+    obj = Frozen(name="[PERSON_1]")
+    object.__setattr__(obj, "note", "hi [PERSON_1]")
+
+    out = OpamiProtectMiddleware._restored(
+        ModelResponse(result=[AIMessage(content="x")], structured_response=obj), placeholders
+    ).structured_response
+
+    assert type(out) is Frozen
+    assert out.name == "Ana Silva"
+    assert out.note == "hi Ana Silva"
+    direct = _restore_structured(obj, lambda t: t.replace("[PERSON_1]", "Ana Silva"))
+    assert direct.note == "hi Ana Silva"
+
+
+def test_rejecting_validator_leaves_structured_response_badged(client):
+    model = ScriptedChatModel(replies=[_structured_reply("Strict", {"name": "[PERSON_1]"})])
+    agent = create_agent(
+        model, response_format=ToolStrategy(Strict), middleware=[OpamiProtectMiddleware(client)]
+    )
+
+    result = ask(agent, TICKET)
+
+    assert type(result["structured_response"]) is Strict
+    assert result["structured_response"].name == "[PERSON_1]"
+
+
+def test_nested_types_are_kept():
+    placeholders = [
+        {"placeholder": "[PERSON_1]", "entity_id": "e1", "type": "person", "text": "Ana Silva"}
+    ]
+    cases = [
+        Outer(name="[PERSON_1]", inner=Address(city="[PERSON_1]")),
+        Nested(name="[PERSON_1]", inner=PModel(name="[PERSON_1]", email="e")),
+    ]
+    for obj in cases:
+        out = OpamiProtectMiddleware._restored(
+            ModelResponse(result=[AIMessage(content="x")], structured_response=obj),
+            placeholders,
+        ).structured_response
+        assert type(out) is type(obj)
+        assert type(out.inner) is type(obj.inner)
+        assert out.name == "Ana Silva" and "[PERSON_" not in repr(out)

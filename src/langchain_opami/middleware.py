@@ -25,6 +25,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from opami_protect import OpamiProtect, Placeholder, restore
+from pydantic import BaseModel
 
 # The most characters the API takes in one call.
 MAX_CHARS = 20_000
@@ -79,6 +80,49 @@ def _map_value(value: Any, fn: Callable[[str], str]) -> Any:
     if isinstance(value, dict):
         return {k: _map_value(v, fn) for k, v in value.items()}
     return value
+
+
+def _restore_structured(value: Any, fn: Callable[[str], str]) -> Any:
+    """Restore the strings of a typed structured response, keeping its class.
+
+    A Pydantic instance goes through ``model_dump`` and ``model_validate`` on its own
+    class. A dataclass instance is rebuilt on its own class: ``init=True`` fields go
+    to the constructor, ``init=False`` fields are set afterwards. If the rebuild
+    raises anything (a validator rejects the real values, say), the original badged
+    object is returned.
+    """
+    try:
+        if isinstance(value, BaseModel):
+            return type(value).model_validate(_map_value(value.model_dump(), fn))
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return _rebuild_dataclass(value, fn)
+    except Exception:
+        return value
+    return value
+
+
+def _restore_field(value: Any, fn: Callable[[str], str]) -> Any:
+    if isinstance(value, BaseModel):
+        return type(value).model_validate(_map_value(value.model_dump(), fn))
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _rebuild_dataclass(value, fn)
+    if isinstance(value, list):
+        return [_restore_field(v, fn) for v in value]
+    if isinstance(value, tuple) and not hasattr(value, "_fields"):
+        return tuple(_restore_field(v, fn) for v in value)
+    if isinstance(value, dict):
+        return {k: _restore_field(v, fn) for k, v in value.items()}
+    return _map_value(value, fn)
+
+
+def _rebuild_dataclass(obj: Any, fn: Callable[[str], str]) -> Any:
+    fields = dataclasses.fields(obj)
+    init = {f.name: _restore_field(getattr(obj, f.name), fn) for f in fields if f.init}
+    rebuilt = type(obj)(**init)
+    for f in fields:
+        if not f.init and hasattr(obj, f.name):
+            object.__setattr__(rebuilt, f.name, _restore_field(getattr(obj, f.name), fn))
+    return rebuilt
 
 
 def _map_content(content: Any, fn: Callable[[str], str]) -> Any:
@@ -398,6 +442,8 @@ class OpamiProtectMiddleware(AgentMiddleware):
         structured = response.structured_response
         if isinstance(structured, (str, list, dict)):
             structured = _map_value(structured, fn)
+        else:
+            structured = _restore_structured(structured, fn)
         return dataclasses.replace(response, result=result, structured_response=structured)
 
     def wrap_model_call(
