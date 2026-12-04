@@ -9,7 +9,7 @@ import dataclasses
 import inspect
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
@@ -254,6 +254,38 @@ def _suffixed(name: str, n: int) -> str:
     if name and name[-1] in "]>)}":
         return f"{name[:-1]}_r{n}{name[-1]}"
     return f"{name}_r{n}"
+
+
+_BRACKETS = {"[": "]", "<": ">", "(": ")", "{": "}"}
+
+
+def _badge_type(name: str) -> str:
+    """The type part of a badge name: ``[PERSON_1_r2]`` gives ``PERSON``.
+
+    One outer bracket pair is removed, then a trailing ``_r<digits>``, then a trailing
+    ``_<digits>``. A name with no number is its own type.
+    """
+    if len(name) >= 2 and _BRACKETS.get(name[0]) == name[-1]:
+        name = name[1:-1]
+    name = re.sub(r"_r\d+$", "", name)
+    return re.sub(r"_\d+$", "", name)
+
+
+def _conflicting_reuses(
+    first: dict[str, str], renames: dict[str, str], reuses: Iterable[str]
+) -> set[str]:
+    """Names in ``reuses`` whose target is the final name of another name with other text.
+
+    ``renames[N]`` is the target of reuse ``N``. The final name of ``K`` is
+    ``renames.get(K, K)``. A swap such as ``{[PERSON_1]: [PERSON_1_r2], [PERSON_2]:
+    [PERSON_1]}`` is not a conflict, because ``[PERSON_1]`` no longer ends up as itself.
+    """
+    final = {k: renames.get(k, k) for k in first}
+    return {
+        n
+        for n in reuses
+        if any(k != n and final[k] == renames[n] and first[k] != first[n] for k in first)
+    }
 
 
 class OpamiProtectMiddleware(AgentMiddleware):
@@ -514,28 +546,58 @@ class OpamiProtectMiddleware(AgentMiddleware):
         """Add one protect call's placeholders to the model call's map.
 
         Each protect call numbers its placeholders from 1, so a name can stand for
-        a different detail in a later batch. A clash is renamed in the new text
-        (``[PERSON_1]`` becomes ``[PERSON_1_r2]``) so that every name the model
-        sees means one detail.
+        a different detail in a later batch. The first entry per name gives its text
+        (as in ``restore``).
+
+        Reuse: an index ``(badge type, text) -> name`` is built from ``existing``
+        only, in insertion order, so the earliest entry wins. A new name with the
+        same type and text as an indexed name is renamed to it and no entry is added:
+        the same detail keeps its badge across batches. If the indexed name is the
+        name itself, it is kept.
+
+        Guard: a reuse is dropped when its target is the final name of another name
+        in this call with a different text (``_conflicting_reuses``); that name then
+        follows the rule below. Otherwise a new name is added, a name with the same
+        text keeps its name, and a name with a different text is renamed in the new
+        text with the lowest free ``_rN`` (``[PERSON_1]`` becomes ``[PERSON_1_r2]``),
+        so that every name the model sees means one detail.
         """
+        first: dict[str, str] = {}
+        entries: dict[str, dict[str, str]] = {}
+        for p in new:
+            if p.placeholder not in first:
+                first[p.placeholder] = p.text
+                entries[p.placeholder] = dataclasses.asdict(p)
         merged = list(existing)
         prior = {e["placeholder"]: e["text"] for e in existing}
-        taken = set(prior) | {p.placeholder for p in new}
+        index: dict[tuple[str, str], str] = {}
+        for name, text in prior.items():
+            index.setdefault((_badge_type(name), text), name)
+        taken = set(prior) | set(first)
         renames: dict[str, str] = {}
-        added: set[str] = set()
-        for p in new:
-            entry = dataclasses.asdict(p)
-            current = prior.get(p.placeholder)
+
+        def plain(name: str) -> None:
+            current = prior.get(name)
             if current is None:
-                if p.placeholder not in added:  # the first entry wins, as in restore()
-                    added.add(p.placeholder)
-                    merged.append(entry)
-            elif current != p.text:
+                merged.append(entries[name])
+            elif current != first[name]:
                 n = 2
-                while _suffixed(p.placeholder, n) in taken:
+                while _suffixed(name, n) in taken:
                     n += 1
-                renamed = _suffixed(p.placeholder, n)
+                renamed = _suffixed(name, n)
                 taken.add(renamed)
-                renames[p.placeholder] = renamed
-                merged.append({**entry, "placeholder": renamed})
+                renames[name] = renamed
+                merged.append({**entries[name], "placeholder": renamed})
+
+        reuses: list[str] = []
+        for name, text in first.items():
+            target = index.get((_badge_type(name), text))
+            if target is None:
+                plain(name)
+            elif target != name:
+                renames[name] = target
+                reuses.append(name)
+        for name in sorted(_conflicting_reuses(first, renames, reuses), key=reuses.index):
+            del renames[name]
+            plain(name)
         return merged, renames
