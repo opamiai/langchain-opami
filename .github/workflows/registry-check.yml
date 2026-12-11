@@ -1,0 +1,49 @@
+name: registry-check
+
+# Manual check of the published package: a fresh install of langchain-opami from PyPI runs
+# scripts/registry_check.py (the README example with a stand-in model) against the live API.
+# It costs a few detect calls per Python version.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "langchain-opami version on PyPI, for example 0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/registry_check.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install langchain-opami from PyPI in a fresh venv
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          check_dir="$(mktemp -d)"
+          echo "CHECK_DIR=$check_dir" >> "$GITHUB_ENV"
+          cp scripts/registry_check.py "$check_dir/"
+          python -m venv "$check_dir/venv"
+          "$check_dir/venv/bin/python" -m pip install --no-cache-dir "langchain-opami==$VERSION"
+      - name: Run the registry check
+        env:
+          OPAMI_API_KEY: ${{ secrets.OPAMI_API_KEY }}
+        run: |
+          cd "$CHECK_DIR"
+          "$CHECK_DIR/venv/bin/python" -I registry_check.py

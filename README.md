@@ -1,9 +1,6 @@
 # langchain-opami
 
-Opami Protect middleware for LangChain agents. It hides private data before the
-model call and puts the real details back in the answer.
-
-> **Status: built locally, not published.** It is not on PyPI yet.
+Hide private data before a prompt reaches the model, and put the real details back in the answer. Opami Protect middleware for LangChain agents.
 
 ## Placeholders are pseudonymisation, not anonymity
 
@@ -14,12 +11,16 @@ restored answer like the original text.
 
 ## Install
 
-Needs Python 3.11+ and LangChain 1.x. From a checkout of this repo:
+Needs Python 3.11+ and LangChain 1.x.
 
 ```bash
-pip install .
+pip install langchain-opami
 export OPAMI_API_KEY=...
 ```
+
+Check the published package: the manual `registry-check.yml` workflow installs
+`langchain-opami` from PyPI in a fresh venv and runs `scripts/registry_check.py`,
+the example below with a stand-in model, against the live API.
 
 ## Use
 
@@ -145,5 +146,9 @@ uv run pytest
 Tests use a mocked Opami API and a mocked chat model. They need no keys.
 
 `scripts/live_separator_check.py` is a manual check against the live API with a real key, run before a release, and not part of the tests (it costs 20 calls).
+
+The registry check (`registry-check.yml`, `scripts/registry_check.py`) is manual
+too and not part of the tests: it uses the live API with a real key and costs a
+few detect calls per Python version.
 
 Licence: MIT.
