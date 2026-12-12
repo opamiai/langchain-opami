@@ -18,6 +18,8 @@ pip install langchain-opami
 export OPAMI_API_KEY=...
 ```
 
+Register and get 1 million characters free (a €2.00 credit). No card. [Pricing](https://console.opami.ai/docs/pricing)
+
 Check the published package: the manual `registry-check.yml` workflow installs
 `langchain-opami` from PyPI in a fresh venv and runs `scripts/registry_check.py`,
 the example below with a stand-in model, against the live API.
