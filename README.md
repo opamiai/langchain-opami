@@ -22,6 +22,10 @@ Check the published package: the manual `registry-check.yml` workflow installs
 `langchain-opami` from PyPI in a fresh venv and runs `scripts/registry_check.py`,
 the example below with a stand-in model, against the live API.
 
+<!-- registry-check -->
+2026-12-12: `langchain-opami 0.1.0 installed from PyPI`, registry check PASS on Python 3.11 and 3.14, [run](https://github.com/opamiai/langchain-opami/actions/runs/49030360619).
+<!-- /registry-check -->
+
 ## Use
 
 ```python
