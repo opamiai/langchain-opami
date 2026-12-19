@@ -32,17 +32,17 @@ script = load_script()
 def _no_detections(request: httpx.Request) -> httpx.Response:
     """An API that finds nothing: the stand-in model gets the real text."""
     body = json.loads(request.content)
-    return httpx.Response(
-        200,
-        json={
-            "request_id": "req_test",
-            "model": body["model"],
-            "detections": [],
-            "usage": {"characters": len(body["text"]), "cost_eur": "0.001"},
-            "placeholder_text": body["text"],
-            "placeholders": [],
-        },
-    )
+    data: dict[str, Any] = {
+        "request_id": "req_test",
+        "model": body["model"],
+        "detections": [],
+        "usage": {"characters": len(body["text"]), "cost_eur": "0.001"},
+        "placeholder_text": body["text"],
+        "placeholders": [],
+    }
+    if "labels" in body:
+        data["labels"] = {"language": "en", "entries": body["labels"].get("entries", [])}
+    return httpx.Response(200, json=data)
 
 
 def use_transport(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
