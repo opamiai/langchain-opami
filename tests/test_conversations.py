@@ -518,3 +518,21 @@ def test_counts_stay_correct_when_a_table_is_replaced_by_a_loaded_one(client):
     assert middleware.labels("x") == {}  # the loaded (empty) table, not dropped by the release
     assert middleware.forget("x") == "dropped"
     assert saved["entries"][0]["text"] == "Ana Silva"
+
+
+def test_the_lock_makes_a_second_concurrent_call_reuse_what_the_first_masked(api_calls):
+    client = _slow_client(api_calls)
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 2)
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+    config = {"configurable": {"thread_id": "c"}}
+
+    def run() -> None:
+        agent.invoke({"messages": [HumanMessage(content="Ana Silva writes.")]}, config)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(api_calls) == 1  # without the lock both calls would send the text
