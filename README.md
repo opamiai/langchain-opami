@@ -147,6 +147,10 @@ other.load_labels(saved, "chat-42")  # in another process
 middleware.forget("chat-42")  # drop it from memory
 ```
 
+`forget(id)` returns `"dropped"` when the table is gone, `"pending"` when a
+call is using it (it goes when the last running call ends, and a call that starts
+after `forget` starts from an empty table), or `"unknown"` when there was none.
+
 Or let the graph keep it: with `OpamiProtectMiddleware(labels_in_state=True)` the
 table is a field of the graph state (`opami_labels`, hidden from the invoke input
 and output), so a LangGraph checkpointer saves it with the thread and a new

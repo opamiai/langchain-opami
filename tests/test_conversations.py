@@ -460,3 +460,61 @@ def test_message_tokens_of_a_stream_stay_masked_and_the_final_state_is_restored(
 
     assert [c[0].content for c in chunks] == ["Hi [PERSON_1]."]
     assert agent.get_state(config).values["messages"][-1].content == "Hi Ana Silva."
+
+
+def _seed(middleware: Any, thread: str) -> Any:
+    held = middleware._acquire(f"thread_id:{thread}")
+    held.conversation.protect("Ana Silva writes.")
+    return held
+
+
+def test_forget_returns_what_it_did(client):
+    middleware = OpamiProtectMiddleware(client)
+    assert middleware.forget("nobody") == "unknown"
+    held = _seed(middleware, "x")
+    middleware._release(held)
+    assert middleware.forget("x") == "dropped"
+    assert middleware.labels("x") == {}
+
+
+def test_forget_while_a_call_runs_drops_the_table_when_that_call_ends(client):
+    middleware = OpamiProtectMiddleware(client)
+    running = _seed(middleware, "x")
+
+    assert middleware.forget("x") == "pending"
+    assert middleware.labels("x") != {}  # still there for the running call
+    middleware._release(running)
+
+    assert middleware.labels("x") == {}
+    assert middleware._users == {} and middleware._doomed == set()
+
+
+def test_a_call_after_forget_starts_from_an_empty_table(client):
+    middleware = OpamiProtectMiddleware(client)
+    running = _seed(middleware, "x")
+    assert middleware.forget("x") == "pending"
+
+    later = middleware._acquire("thread_id:x")
+
+    assert later is not running
+    assert later.conversation.labels == {}
+    middleware._release(running)  # the old call ends: the new table must stay
+    assert middleware._conversations["thread_id:x"] is later
+    assert middleware._users == {"thread_id:x": 1}
+    middleware._release(later)
+    assert middleware._users == {} and middleware.labels("x") == {}
+
+
+def test_counts_stay_correct_when_a_table_is_replaced_by_a_loaded_one(client):
+    middleware = OpamiProtectMiddleware(client)
+    running = _seed(middleware, "x")
+    saved = middleware.labels("x")
+    middleware.load_labels({}, "x")  # replaced while a call is running
+    assert middleware._users == {"thread_id:x": 1}
+
+    middleware._release(running)
+
+    assert middleware._users == {}
+    assert middleware.labels("x") == {}  # the loaded (empty) table, not dropped by the release
+    assert middleware.forget("x") == "dropped"
+    assert saved["entries"][0]["text"] == "Ana Silva"

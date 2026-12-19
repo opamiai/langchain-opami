@@ -301,8 +301,8 @@ class _Conversation:
         self.masked: OrderedDict[str, str] = OrderedDict()
         # One call at a time runs protect-and-remember on this conversation.
         self.lock = threading.Lock()
-        # Calls using it now: such a conversation is never evicted from the store.
-        self.users = 0
+        # The store key it was acquired under (None: a conversation of one call, kept nowhere).
+        self.key: str | None = None
 
     def remember(self, masked: Mapping[str, str]) -> None:
         for key, value in masked.items():
@@ -429,7 +429,11 @@ class OpamiProtectMiddleware(AgentMiddleware):
         self._source_name = conversation_key if isinstance(conversation_key, str) else "custom"
         self._shared = shared_conversation
         self._max_conversations = max_conversations
-        self._conversations: OrderedDict[str | None, _Conversation] = OrderedDict()
+        self._conversations: OrderedDict[str, _Conversation] = OrderedDict()
+        # Calls using each store key now (counted per key, not per object) and the keys
+        # marked by forget() while in use: the last release drops them.
+        self._users: dict[str, int] = {}
+        self._doomed: set[str] = set()
         self._lock = threading.Lock()
         self._labels_in_state = labels_in_state
         if labels_in_state:
@@ -467,28 +471,48 @@ class OpamiProtectMiddleware(AgentMiddleware):
 
         From memory, else new (from ``saved`` if given). No key: a fresh conversation
         that is not stored. ``saved`` is the table found in the graph state; it replaces
-        the one in memory when it holds other entries and no call is using that one.
+        the one in memory when it holds other entries and no call is using that one. A
+        key marked by ``forget`` while in use starts a fresh table.
         """
         if key is None:
-            alone = _Conversation(self._client.conversation(labels=saved, **self._options))
-            alone.users = 1
-            return alone
+            return _Conversation(self._client.conversation(labels=saved, **self._options))
         with self._lock:
             found = self._conversations.get(key)
-            held: _Conversation = found  # type: ignore[assignment]
-            if found is None or (
-                saved and found.users == 0 and found.conversation.labels != dict(saved)
-            ):
-                held = _Conversation(self._client.conversation(labels=saved, **self._options))
+            busy = self._users.get(key, 0) > 0
+            replace = key in self._doomed or (
+                found is not None
+                and saved
+                and not busy
+                and found.conversation.labels != dict(saved)
+            )
+            if found is None or replace:
+                held = _Conversation(
+                    self._client.conversation(
+                        labels=None if key in self._doomed else saved, **self._options
+                    )
+                )
+                held.key = key
                 self._conversations[key] = held
+                self._doomed.discard(key)
+            else:
+                held = found
             self._conversations.move_to_end(key)
-            held.users += 1
+            self._users[key] = self._users.get(key, 0) + 1
             self._evict()
             return held
 
     def _release(self, held: _Conversation) -> None:
+        if held.key is None:
+            return
         with self._lock:
-            held.users -= 1
+            left = self._users.get(held.key, 1) - 1
+            if left > 0:
+                self._users[held.key] = left
+            else:
+                self._users.pop(held.key, None)
+                if held.key in self._doomed:
+                    self._doomed.discard(held.key)
+                    self._conversations.pop(held.key, None)
             self._evict()
 
     def _evict(self) -> None:
@@ -497,7 +521,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
         for key in list(self._conversations):
             if len(self._conversations) <= self._max_conversations:
                 break
-            if self._conversations[key].users == 0:
+            if self._users.get(key, 0) == 0:
                 del self._conversations[key]
 
     def labels(self, conversation_id: str | None = None) -> dict[str, Any]:
@@ -516,27 +540,37 @@ class OpamiProtectMiddleware(AgentMiddleware):
         """Start (or replace) a conversation from a saved table, from ``labels(id)``.
 
         Raises ``TypeError`` or ``ValueError`` when ``labels`` is not a table, and
-        ``ValueError`` when there is no id and ``shared_conversation`` is off.
+        ``ValueError`` when there is no id and ``shared_conversation`` is off. Calls
+        running now keep the table they started with.
         """
         key = self._stored(conversation_id)
         if key is None:
             raise ValueError("load_labels needs a conversation id, or shared_conversation=True.")
         fresh = _Conversation(self._client.conversation(labels=labels, **self._options))
+        fresh.key = key
         with self._lock:
-            old = self._conversations.get(key)
-            if old is not None:
-                fresh.users = old.users
             self._conversations[key] = fresh
             self._conversations.move_to_end(key)
+            self._doomed.discard(key)
             self._evict()
 
-    def forget(self, conversation_id: str | None = None) -> None:
-        """Drop the table of a conversation from memory (the end of a chat)."""
+    def forget(self, conversation_id: str | None = None) -> str:
+        """Drop the table of a conversation from memory (the end of a chat).
+
+        Returns ``"dropped"`` when it is gone now, ``"pending"`` when a call is using it:
+        it is dropped when the last running call ends, and a call that starts after
+        ``forget`` starts from an empty table, and ``"unknown"`` when there was nothing
+        to drop.
+        """
         key = self._stored(conversation_id)
         with self._lock:
-            held = self._conversations.get(key or "")
-            if held is not None and held.users == 0:
-                del self._conversations[key or ""]
+            if key is None or key not in self._conversations:
+                return "unknown"
+            if self._users.get(key, 0) > 0:
+                self._doomed.add(key)
+                return "pending"
+            del self._conversations[key]
+            return "dropped"
 
     # 1. Find the texts to protect.
 
