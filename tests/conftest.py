@@ -13,63 +13,73 @@ from opami_protect import OpamiProtect
 from pydantic import Field
 
 PATTERNS = [
-    ("PERSON", re.compile(r"Ana Silva|Bruno Costa|Marta Reis")),
+    ("PERSON", re.compile(r"Ana Silva|Bruno Costa|Marta Reis|Ana\b|Bruno\b|Marta\b")),
     ("EMAIL", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
     ("PHONE", re.compile(r"\b\d{3} \d{3} \d{3}\b")),
 ]
+# A first name alone has the label of the full name, as the real API does when the full
+# name is already in the label table.
+FIRST_NAMES = {"Ana": "Ana Silva", "Bruno": "Bruno Costa", "Marta": "Marta Reis"}
 
 
 def _detect(request: httpx.Request, calls: list[dict[str, Any]]) -> httpx.Response:
+    """The mocked /v1/detect: finds the PATTERNS and follows the label table rules.
+
+    The table in the request (``labels``) is read, a known spelling keeps its label, a
+    first name takes the label of its full name when that is in the table, and a new
+    detail gets the next free ``[TYPE_n]``. The updated table is returned as ``labels``.
+    """
     body = json.loads(request.content)
     calls.append(body)
     text: str = body["text"]
     exclude = {e.lower() for e in body.get("exclude", [])}
+    entries: list[dict[str, str]] = [dict(e) for e in body.get("labels", {}).get("entries", [])]
+    label_of: dict[str, str] = {}
+    for e in entries:
+        label_of.setdefault(e["text"], e["placeholder"])
     found = sorted(
         (m.start(), m.end(), label, m.group(0))
         for label, rx in PATTERNS
         if label.lower() not in exclude
         for m in rx.finditer(text)
     )
-    names: dict[tuple[str, str], str] = {}
-    counters: dict[str, int] = {}
-    placeholders, detections, pieces, pos = [], [], [], 0
+    placeholders: list[dict[str, str]] = []
+    detections, pieces, pos = [], [], 0
     for start, end, label, real in found:
-        key = (label, real)
-        if key not in names:
-            counters[label] = counters.get(label, 0) + 1
-            names[key] = f"[{label}_{counters[label]}]"
+        if real not in label_of:
+            full = FIRST_NAMES.get(real)
+            if full in label_of:
+                label_of[real] = label_of[full]
+            else:
+                numbers = [
+                    int(m.group(1))
+                    for e in entries
+                    if (m := re.fullmatch(rf"\[{label}_(\d+)\]", e["placeholder"]))
+                ]
+                label_of[real] = f"[{label}_{max(numbers, default=0) + 1}]"
+            entries.append({"placeholder": label_of[real], "text": real, "type": label.lower()})
+        name = label_of[real]
+        if name not in [p["placeholder"] for p in placeholders]:
             placeholders.append(
-                {
-                    "placeholder": names[key],
-                    "entity_id": f"e{len(names)}",
-                    "type": label.lower(),
-                    "text": real,
-                }
+                {"placeholder": name, "entity_id": name, "type": label.lower(), "text": real}
             )
-        entity_id = f"e{list(names).index(key) + 1}"
         detections.append(
-            {
-                "text": real,
-                "type": label.lower(),
-                "start": start,
-                "end": end,
-                "entity_id": entity_id,
-            }
+            {"text": real, "type": label.lower(), "start": start, "end": end, "entity_id": name}
         )
-        pieces += [text[pos:start], names[key]]
+        pieces += [text[pos:start], name]
         pos = end
     pieces.append(text[pos:])
-    return httpx.Response(
-        200,
-        json={
-            "request_id": "req_test",
-            "model": body["model"],
-            "detections": detections,
-            "usage": {"characters": len(text), "cost_eur": "0.001"},
-            "placeholder_text": "".join(pieces),
-            "placeholders": placeholders,
-        },
-    )
+    data: dict[str, Any] = {
+        "request_id": "req_test",
+        "model": body["model"],
+        "detections": detections,
+        "usage": {"characters": len(text), "cost_eur": "0.001"},
+        "placeholder_text": "".join(pieces),
+        "placeholders": placeholders,
+    }
+    if "labels" in body:
+        data["labels"] = {"language": "en", "entries": entries}
+    return httpx.Response(200, json=data)
 
 
 @pytest.fixture

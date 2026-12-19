@@ -6,13 +6,21 @@ stays in the text, and the rest of the text can still identify a person.
 
 import asyncio
 import dataclasses
+import hashlib
 import inspect
 import re
-from collections.abc import Awaitable, Callable, Iterable
-from typing import Any
+import threading
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Annotated, Any, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langchain.agents.middleware.types import (
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+    PrivateStateAttr,
+)
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -23,7 +31,8 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from opami_protect import OpamiProtect, Placeholder, restore
+from langgraph.config import get_config
+from opami_protect import OpamiProtect
 from pydantic import BaseModel
 
 from langchain_opami._split import MAX_CHARS, OpamiProtectError, split_text
@@ -44,6 +53,15 @@ REFUSED_OPTIONS: tuple[str, ...] = tuple(REFUSED_OPTION_REASONS)
 # Joins texts in one protect call. Fixed words only: no digit, no hex run, no brackets and
 # no brand word, because the live API badged the earlier random "[[opami-<hex>]]" line (T-116).
 BATCH_SEPARATOR = "\n§§ message break §§\n"
+
+# The conversations kept in memory, least recently used dropped beyond this many.
+DEFAULT_MAX_CONVERSATIONS = 1_000
+# The masked texts remembered per conversation (see _Conversation.masked).
+MAX_MASKED_TEXTS = 5_000
+# Name of the graph state field that holds the label table when labels_in_state=True.
+STATE_KEY = "opami_labels"
+# Keys of the runnable config's ``configurable`` that identify a conversation, in order.
+CONVERSATION_ID_KEYS = ("conversation_id", "thread_id", "session_id")
 
 # Block types that carry no text for the model to read; they pass through untouched.
 _MEDIA_TYPES = frozenset({"image", "image_url", "audio", "input_audio", "video"})
@@ -253,74 +271,114 @@ def _set_in(node: Any, path: _Path, text: str) -> Any:
     return {**node, head: _set_in(node[head], rest, text)}
 
 
-def _suffixed(name: str, n: int) -> str:
-    if name and name[-1] in "]>)}":
-        return f"{name[:-1]}_r{n}{name[-1]}"
-    return f"{name}_r{n}"
+class _LabelsState(AgentState[Any]):
+    """Graph state field used when ``labels_in_state=True``: the label table, kept out of
+    the invoke input and output but saved by a checkpointer."""
+
+    opami_labels: NotRequired[Annotated[dict[str, Any], PrivateStateAttr]]
 
 
-_BRACKETS = {"[": "]", "<": ">", "(": ")", "{": "}"}
+def _digest(text: str) -> str:
+    """Key of a masked text. The real text itself is never kept as a key."""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _badge_type(name: str) -> str:
-    """The type part of a badge name: ``[PERSON_1_r2]`` gives ``PERSON``.
+class _Conversation:
+    """One conversation: the SDK conversation (its label table) and the masked texts.
 
-    One outer bracket pair is removed, then a trailing ``_r<digits>``, then a trailing
-    ``_<digits>``. A name with no number is its own type.
+    ``masked`` maps the digest of a real text to its masked text, so a message that
+    was masked before is not sent again. It holds masked text only and is bounded.
     """
-    if len(name) >= 2 and _BRACKETS.get(name[0]) == name[-1]:
-        name = name[1:-1]
-    name = re.sub(r"_r\d+$", "", name)
-    return re.sub(r"_\d+$", "", name)
+
+    def __init__(self, conversation: Any) -> None:
+        self.conversation = conversation
+        self.masked: OrderedDict[str, str] = OrderedDict()
+
+    def remember(self, masked: Mapping[str, str]) -> None:
+        for key, value in masked.items():
+            self.masked[key] = value
+            self.masked.move_to_end(key)
+        while len(self.masked) > MAX_MASKED_TEXTS:
+            self.masked.popitem(last=False)
 
 
-def _conflicting_reuses(
-    first: dict[str, str], renames: dict[str, str], reuses: Iterable[str]
-) -> set[str]:
-    """Names in ``reuses`` whose target is the final name of another name with other text.
+def _restorer(table: Mapping[str, Any]) -> Callable[[str], str]:
+    """A function that puts the real details back, from a label table.
 
-    ``renames[N]`` is the target of reuse ``N``. The final name of ``K`` is
-    ``renames.get(K, K)``. A swap such as ``{[PERSON_1]: [PERSON_1_r2], [PERSON_2]:
-    [PERSON_1]}`` is not a conflict, because ``[PERSON_1]`` no longer ends up as itself.
+    The first entry of a label gives its text, matching is exact, longest label first,
+    in one pass (the rule of ``Conversation.restore``). The pattern is built once.
     """
-    final = {k: renames.get(k, k) for k in first}
-    return {
-        n
-        for n in reuses
-        if any(k != n and final[k] == renames[n] and first[k] != first[n] for k in first)
-    }
+    mapping: dict[str, str] = {}
+    for entry in table.get("entries") or []:
+        if entry.get("placeholder"):
+            mapping.setdefault(entry["placeholder"], entry["text"])
+    if not mapping:
+        return lambda text: text
+    pattern = re.compile(
+        "|".join(re.escape(k) for k in sorted(mapping, key=lambda k: (-len(k), k)))
+    )
+    return lambda text: pattern.sub(lambda m: mapping[m.group(0)], text) if text else text
 
 
 class OpamiProtectMiddleware(AgentMiddleware):
     """Hide private data from the model with Opami Protect, and put it back in the answer.
 
     ``wrap_model_call`` protects the whole request for each model call: the text
-    of every user, tool and earlier AI message is sent to ``client.protect(...)``
-    (one call per 20,000 characters) and replaced with the badged text in the
-    request only. The agent state and checkpoints keep the real text. The AI
-    message in the response is restored with ``restore(text, placeholders)``
-    before the agent, its tools or the caller see it.
+    of every user, tool and earlier AI message is sent through a conversation of the
+    Opami SDK (``client.conversation()``, one call per 20,000 characters) and replaced
+    with the masked text in the request only. The agent state and checkpoints keep the
+    real text. The AI message in the response is restored with the conversation's
+    label table before the agent, its tools or the caller see it.
 
-    The placeholder map exists only inside that one model call. It is not put in
-    agent state, a store, a log or a checkpoint, and nothing is shared between
-    calls or runs. Placeholders are pseudonymisation, not anonymity.
+    One conversation keeps one label table: the same person, company or project gets
+    the same label (``[PERSON_1]``) in every model call of that conversation, and a
+    message masked before is not sent again. What identifies a conversation, in this
+    order:
+
+    1. ``conversation_id``, when you pass a function: ``conversation_id(request)`` returns
+       the id, or ``None`` to go on to the next rule.
+    2. ``conversation_id``, then ``thread_id``, then ``session_id`` in the
+       ``configurable`` of the runnable config of the run (``thread_id`` is the key
+       LangGraph checkpointers use).
+    3. Nothing: the middleware object has one conversation of its own, shared by every
+       run that carries no id. Give each end customer a ``thread_id`` unless one agent
+       object serves one conversation only.
+
+    An id you supply is trusted as your own: two runs with the same id share one table,
+    two ids never do. The tables live in memory in this process, at most
+    ``max_conversations`` of them (least recently used dropped), and are never logged.
+    Read one with ``labels(id)`` and load one with ``load_labels(labels, id)`` to keep it
+    in your own store, or pass ``labels_in_state=True`` to keep it in the graph state, so
+    that a LangGraph checkpointer saves it with the thread.
+
+    The table holds the real details: store it as carefully as the original text.
+    Placeholders are pseudonymisation, not anonymity.
 
     Args:
-        client: An ``opami_protect.OpamiProtect`` client. Defaults to
-            ``OpamiProtect()``, which reads ``OPAMI_API_KEY``.
+        client: An ``opami_protect.OpamiProtect`` (or ``AsyncOpamiProtect``) client.
+            Defaults to ``OpamiProtect()``, which reads ``OPAMI_API_KEY``. It needs
+            ``opami-protect`` 0.2.0 or later (``client.conversation()``).
         apply_to_input: Protect user (human) messages. Default True.
         apply_to_tool_results: Protect tool messages. Default True.
         allow_unprotected_blocks: Text blocks (``text``, ``text-plain``) are
             protected and image, audio and video blocks pass through. Any other
             block in a user or tool message raises ``OpamiProtectError`` before
             the model call, because it could carry real details. Set True to let
-            such blocks reach the model unbadged. Default False.
-        **protect_options: Passed to ``client.protect`` on every call, for
-            example ``exclude=["email"]`` or ``model=...``. These are refused
+            such blocks reach the model unmasked. Default False.
+        conversation_id: A function ``(request) -> str | None`` that names the
+            conversation of a model call. Default None: use the config keys above.
+        max_conversations: How many conversations to keep in memory. Default 1,000.
+        labels_in_state: Keep the label table in the graph state (field
+            ``opami_labels``, hidden from the invoke input and output) so that a
+            checkpointer saves it with the thread. The state then wins over the memory
+            when they differ, for example after a rewind. Default False. Needs a
+            LangChain that has ``ExtendedModelResponse``.
+        **protect_options: Passed to ``client.conversation(...)``, for example
+            ``exclude=["email"]`` or ``model=...``. These are refused
             with ``ValueError`` at construction, whatever their value: ``output``
             (only placeholders can be restored), ``seed`` (it would repeat across
             calls), ``locale`` (it only shapes replace mode), ``idempotency_key``
-            (one key cannot be reused across calls) and ``text`` (the middleware
+            (the API refuses a key with a label table) and ``text`` (the middleware
             sets it).
     """
 
@@ -331,6 +389,9 @@ class OpamiProtectMiddleware(AgentMiddleware):
         apply_to_input: bool = True,
         apply_to_tool_results: bool = True,
         allow_unprotected_blocks: bool = False,
+        conversation_id: Callable[[ModelRequest], str | None] | None = None,
+        max_conversations: int = DEFAULT_MAX_CONVERSATIONS,
+        labels_in_state: bool = False,
         **protect_options: Any,
     ) -> None:
         super().__init__()
@@ -339,11 +400,91 @@ class OpamiProtectMiddleware(AgentMiddleware):
                 raise ValueError(
                     f"{name} cannot be set on the middleware: {REFUSED_OPTION_REASONS[name]}."
                 )
+        if not isinstance(max_conversations, int) or max_conversations < 1:
+            raise ValueError("max_conversations must be an int of at least 1.")
         self._client = client if client is not None else OpamiProtect()
         self._apply_to_input = apply_to_input
         self._apply_to_tool_results = apply_to_tool_results
         self._allow_unprotected = allow_unprotected_blocks
         self._options = dict(protect_options)
+        self._id_of = conversation_id
+        self._max_conversations = max_conversations
+        self._conversations: OrderedDict[str | None, _Conversation] = OrderedDict()
+        self._lock = threading.Lock()
+        self._labels_in_state = labels_in_state
+        if labels_in_state:
+            try:
+                from langchain.agents.middleware.types import ExtendedModelResponse  # noqa: F401
+            except ImportError as exc:  # pragma: no cover - depends on the installed LangChain
+                raise ImportError(
+                    "labels_in_state=True needs a LangChain version that has ExtendedModelResponse."
+                ) from exc
+            self.state_schema = _LabelsState
+        # Build one conversation now, so a wrong option fails here and not in a run.
+        self._client.conversation(**self._options)
+
+    # 0. Conversations: which one a model call belongs to, and its table.
+
+    def _key(self, request: ModelRequest) -> str | None:
+        """The id of the conversation of this model call, or None for the shared one."""
+        if self._id_of is not None:
+            found = self._id_of(request)
+            if found is not None:
+                return str(found)
+        try:
+            configurable = get_config().get("configurable") or {}
+        except RuntimeError:  # outside a LangGraph run
+            return None
+        for name in CONVERSATION_ID_KEYS:
+            value = configurable.get(name)
+            if value is not None and value != "":
+                return str(value)
+        return None
+
+    def _conversation(
+        self, key: str | None, saved: Mapping[str, Any] | None = None
+    ) -> _Conversation:
+        """The conversation of ``key``: from memory, else new (from ``saved`` if given).
+
+        ``saved`` is the table found in the graph state. It replaces the table in memory
+        when it holds other entries (a rewound checkpoint, another process).
+        """
+        with self._lock:
+            held = self._conversations.get(key)
+            if held is not None and (not saved or held.conversation.labels == dict(saved)):
+                self._conversations.move_to_end(key)
+                return held
+            held = _Conversation(self._client.conversation(labels=saved, **self._options))
+            self._conversations[key] = held
+            self._conversations.move_to_end(key)
+            while len(self._conversations) > self._max_conversations:
+                self._conversations.popitem(last=False)
+            return held
+
+    def labels(self, conversation_id: str | None = None) -> dict[str, Any]:
+        """The label table of a conversation as a plain dict that ``json.dumps`` accepts.
+
+        ``conversation_id`` is the ``thread_id`` (or other id) you gave the run; ``None``
+        is the conversation shared by runs without an id. An unknown id gives ``{}``.
+        The table holds the real details: store it as carefully as the original text.
+        """
+        with self._lock:
+            held = self._conversations.get(conversation_id)
+        return held.conversation.labels if held is not None else {}
+
+    def load_labels(self, labels: Mapping[str, Any], conversation_id: str | None = None) -> None:
+        """Start (or replace) a conversation from a saved table, from ``labels(id)``.
+
+        Raises ``TypeError`` or ``ValueError`` when ``labels`` is not a table.
+        """
+        with self._lock:
+            self._conversations.pop(conversation_id, None)
+        self._conversation(conversation_id, labels)
+
+    def forget(self, conversation_id: str | None = None) -> None:
+        """Drop the table of a conversation from memory (the end of a chat)."""
+        with self._lock:
+            self._conversations.pop(conversation_id, None)
 
     # 1. Find the texts to protect.
 
@@ -436,24 +577,16 @@ class OpamiProtectMiddleware(AgentMiddleware):
 
     # 2. Badge the request with one batch result at a time.
 
-    def _apply(
-        self,
-        separator: str,
-        batch: list[int],
-        result: Any,
-        placeholders: list[dict[str, str]],
-        badged: list[str | None],
-    ) -> list[dict[str, str]]:
+    @staticmethod
+    def _apply(separator: str, batch: list[int], result: Any, badged: list[str | None]) -> None:
         parts = result.text.split(separator)
         if len(parts) != len(batch):
             raise OpamiProtectError(
                 "Opami Protect changed the message boundaries; refusing to send the "
                 "messages to the model."
             )
-        placeholders, renames = self._merge(placeholders, result.placeholders)
         for n, part in zip(batch, parts, strict=False):
-            badged[n] = _replace_all(part, renames)
-        return placeholders
+            badged[n] = part
 
     @staticmethod
     def _badged_request(
@@ -474,17 +607,44 @@ class OpamiProtectMiddleware(AgentMiddleware):
         ]
         return request.override(messages=new_messages)
 
+    @staticmethod
+    def _unseen(held: _Conversation, texts: list[str]) -> tuple[list[str], list[str]]:
+        """The digest of each text, and the texts (once each) that are not masked yet."""
+        keys = [_digest(t) for t in texts]
+        todo: dict[str, str] = {}
+        for key, text in zip(keys, texts, strict=True):
+            if key not in held.masked and key not in todo:
+                todo[key] = text
+        return keys, list(todo.values())
+
+    @staticmethod
+    def _finish(
+        held: _Conversation,
+        keys: list[str],
+        sent: list[str],
+        badged: list[str | None],
+        layout: list[list[tuple[int | None, str]]],
+    ) -> list[str]:
+        """Remember the texts just masked and give the masked text of every slot."""
+        fresh = dict(
+            zip(
+                (_digest(t) for t in sent),
+                OpamiProtectMiddleware._rejoin(layout, badged),
+                strict=True,
+            )
+        )
+        held.remember(fresh)
+        return [fresh[k] if k in fresh else held.masked[k] for k in keys]
+
     # 3. Restore the response.
 
     @staticmethod
-    def _restored(response: Any, placeholders: list[dict[str, str]]) -> Any:
+    def _restored(response: Any, table: Mapping[str, Any]) -> Any:
         if isinstance(response, AIMessage):
             response = ModelResponse(result=[response])
-        if not placeholders or not isinstance(response, ModelResponse):
+        if not isinstance(response, ModelResponse):
             return response
-
-        def fn(text: str) -> str:
-            return restore(text, placeholders)
+        fn = _restorer(table)
 
         result: list[BaseMessage] = []
         for m in response.result:
@@ -505,105 +665,63 @@ class OpamiProtectMiddleware(AgentMiddleware):
             structured = _restore_structured(structured, fn)
         return dataclasses.replace(response, result=result, structured_response=structured)
 
+    def _answer(self, response: Any, held: _Conversation) -> Any:
+        """The restored response, with the label table added to the state if asked."""
+        table = held.conversation.labels
+        restored = self._restored(response, table)
+        if not self._labels_in_state or not isinstance(restored, ModelResponse):
+            return restored
+        from langchain.agents.middleware.types import ExtendedModelResponse
+        from langgraph.types import Command
+
+        return ExtendedModelResponse(
+            model_response=restored, command=Command(update={STATE_KEY: table})
+        )
+
+    def _prepare(self, request: ModelRequest) -> tuple[Any, ...] | None:
+        slots = self._slots(request.messages)
+        if not slots:
+            return None
+        saved: Any = request.state.get(STATE_KEY) if self._labels_in_state else None
+        held = self._conversation(self._key(request), saved)
+        keys, sent = self._unseen(held, [t for _slot, t in slots])
+        texts, layout = self._pieces(sent)
+        separator, batches = self._batches(texts)
+        return slots, held, keys, sent, texts, layout, separator, batches
+
     def wrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> Any:
-        slots = self._slots(request.messages)
-        if not slots:
+        prepared = self._prepare(request)
+        if prepared is None:
             return handler(request)
-        texts, layout = self._pieces([t for _slot, t in slots])
-        separator, batches = self._batches(texts)
-        placeholders: list[dict[str, str]] = []
+        slots, held, keys, sent, texts, layout, separator, batches = prepared
         badged: list[str | None] = [None] * len(texts)
         for batch in batches:
-            result = self._client.protect(separator.join(texts[n] for n in batch), **self._options)
-            placeholders = self._apply(separator, batch, result, placeholders, badged)
-        response = handler(self._badged_request(request, slots, self._rejoin(layout, badged)))
-        return self._restored(response, placeholders)
+            result = held.conversation.protect(separator.join(texts[n] for n in batch))
+            self._apply(separator, batch, result, badged)
+        masked = self._finish(held, keys, sent, badged, layout)
+        return self._answer(handler(self._badged_request(request, slots, masked)), held)
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> Any:
-        slots = self._slots(request.messages)
-        if not slots:
+        prepared = self._prepare(request)
+        if prepared is None:
             return await handler(request)
-        texts, layout = self._pieces([t for _slot, t in slots])
-        separator, batches = self._batches(texts)
-        placeholders: list[dict[str, str]] = []
+        slots, held, keys, sent, texts, layout, separator, batches = prepared
         badged: list[str | None] = [None] * len(texts)
+        protect = held.conversation.protect
         for batch in batches:
             joined = separator.join(texts[n] for n in batch)
-            if inspect.iscoroutinefunction(getattr(self._client, "protect", None)):
-                result = await self._client.protect(joined, **self._options)  # type: ignore[misc]
+            if inspect.iscoroutinefunction(protect):
+                result = await protect(joined)
             else:
-                result = await asyncio.to_thread(self._client.protect, joined, **self._options)
-            placeholders = self._apply(separator, batch, result, placeholders, badged)
-        response = await handler(self._badged_request(request, slots, self._rejoin(layout, badged)))
-        return self._restored(response, placeholders)
-
-    @staticmethod
-    def _merge(
-        existing: list[dict[str, str]], new: list[Placeholder]
-    ) -> tuple[list[dict[str, str]], dict[str, str]]:
-        """Add one protect call's placeholders to the model call's map.
-
-        Each protect call numbers its placeholders from 1, so a name can stand for
-        a different detail in a later batch. The first entry per name gives its text
-        (as in ``restore``).
-
-        Reuse: an index ``(badge type, text) -> name`` is built from ``existing``
-        only, in insertion order, so the earliest entry wins. A new name with the
-        same type and text as an indexed name is renamed to it and no entry is added:
-        the same detail keeps its badge across batches. If the indexed name is the
-        name itself, it is kept.
-
-        Guard: a reuse is dropped when its target is the final name of another name
-        in this call with a different text (``_conflicting_reuses``); that name then
-        follows the rule below. Otherwise a new name is added, a name with the same
-        text keeps its name, and a name with a different text is renamed in the new
-        text with the lowest free ``_rN`` (``[PERSON_1]`` becomes ``[PERSON_1_r2]``),
-        so that every name the model sees means one detail.
-        """
-        first: dict[str, str] = {}
-        entries: dict[str, dict[str, str]] = {}
-        for p in new:
-            if p.placeholder not in first:
-                first[p.placeholder] = p.text
-                entries[p.placeholder] = dataclasses.asdict(p)
-        merged = list(existing)
-        prior = {e["placeholder"]: e["text"] for e in existing}
-        index: dict[tuple[str, str], str] = {}
-        for name, text in prior.items():
-            index.setdefault((_badge_type(name), text), name)
-        taken = set(prior) | set(first)
-        renames: dict[str, str] = {}
-
-        def plain(name: str) -> None:
-            current = prior.get(name)
-            if current is None:
-                merged.append(entries[name])
-            elif current != first[name]:
-                n = 2
-                while _suffixed(name, n) in taken:
-                    n += 1
-                renamed = _suffixed(name, n)
-                taken.add(renamed)
-                renames[name] = renamed
-                merged.append({**entries[name], "placeholder": renamed})
-
-        reuses: list[str] = []
-        for name, text in first.items():
-            target = index.get((_badge_type(name), text))
-            if target is None:
-                plain(name)
-            elif target != name:
-                renames[name] = target
-                reuses.append(name)
-        for name in sorted(_conflicting_reuses(first, renames, reuses), key=reuses.index):
-            del renames[name]
-            plain(name)
-        return merged, renames
+                result = await asyncio.to_thread(protect, joined)
+            self._apply(separator, batch, result, badged)
+        masked = self._finish(held, keys, sent, badged, layout)
+        return self._answer(await handler(self._badged_request(request, slots, masked)), held)

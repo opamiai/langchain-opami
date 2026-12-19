@@ -6,12 +6,12 @@ Hide private data before a prompt reaches the model, and put the real details ba
 
 The model sees placeholders such as `[PERSON_1]` instead of names, emails and
 other private details. Anything Opami Protect misses stays in the text, and the
-rest of the text can still point to a person. Treat the placeholder map and the
+rest of the text can still point to a person. Treat the label table and the
 restored answer like the original text.
 
 ## Install
 
-Needs Python 3.11+ and LangChain 1.x.
+Needs Python 3.11+, LangChain 1.x and `opami-protect` 0.2.0 or later (installed with the package). The same middleware for JavaScript is [`langchain-opami` on npm](https://github.com/opamiai/langchain-opami-js).
 
 ```bash
 pip install langchain-opami
@@ -49,18 +49,23 @@ middleware in the list wraps the model call outermost, so the last one sits
 closest to the model: anything another middleware adds to the request is then
 protected too.
 
-`OpamiProtectMiddleware(client=None, *, apply_to_input=True,
-apply_to_tool_results=True, allow_unprotected_blocks=False, **protect_options)`.
+```python
+OpamiProtectMiddleware(
+    client=None, *, apply_to_input=True, apply_to_tool_results=True,
+    allow_unprotected_blocks=False, conversation_id=None,
+    max_conversations=1000, labels_in_state=False, **protect_options,
+)
+```
+
 Pass your own `opami_protect.OpamiProtect` client as `client`. Other keyword
-options, such as `exclude=["email"]` or `model=...`, go to `client.protect(...)`
-on every call. These are refused with a `ValueError` when you build the
-middleware, whatever their value:
+options, such as `exclude=["email"]` or `model=...`, go to
+`client.conversation(...)`. These are refused with a `ValueError` when you build
+the middleware, whatever their value:
 
 - `output`: the middleware can only restore placeholders.
 - `seed`: it would repeat across the calls of a run.
 - `locale`: it only shapes replace mode, which the middleware never uses.
-- `idempotency_key`: the middleware makes many protect calls and the API refuses
-  a reused key; the client makes a new key for each call.
+- `idempotency_key`: the API refuses a key together with a label table.
 - `text`: the middleware sets the text of each call itself.
 
 (For replace mode call `client.detect(output="replace")` yourself; it
@@ -69,33 +74,75 @@ has no restore.)
 ## What it does
 
 - `wrap_model_call` (and `awrap_model_call` for `ainvoke`): for each model call,
-  the text of the whole outgoing conversation, meaning every user (human), tool
-  and earlier AI message in the request, AI tool-call arguments included, goes
-  through `client.protect(...)`. Only the request sent to the model is badged.
-  The agent state and checkpoints keep the real text. The system prompt is not
-  changed.
-- The AI message in the model's response is restored with
-  `restore(text, placeholders)`, on its text and its tool-call arguments, before
-  the agent, its tools or the caller see it.
+  the text of the outgoing conversation, meaning every user (human), tool and
+  earlier AI message in the request, AI tool-call arguments included, goes
+  through the conversation of the Opami SDK (`client.conversation()`). Only the
+  request sent to the model is changed. The agent state and checkpoints keep the
+  real text. The system prompt is not changed.
+- The AI message in the model's response is restored with the label table of the
+  conversation, on its text and its tool-call arguments, before the agent, its
+  tools or the caller see it.
 - Typed structured output (`structured_response` from a Pydantic model or a
-  dataclass in `response_format`) is restored too, and stays badged if its class
+  dataclass in `response_format`) is restored too, and stays masked if its class
   rejects the real values.
-- The placeholder map exists only inside that one model call. It is never put in
-  agent state, a store, a log or a checkpoint, and nothing is kept on the
-  middleware object or shared between calls, runs or threads. A follow-up on the
-  same thread (with a checkpointer) is protected from scratch, earlier AI
-  answers included, so it sends no real details to the model and placeholder
-  numbers cannot clash with earlier turns.
-- The API takes at most 20,000 characters per call. When the conversation is
+- The API takes at most 20,000 characters per call. When the new text is
   longer, the middleware makes one protect call per batch of at most 20,000
   characters. A single message text over 20,000 characters is split first: at a
   blank line, else a line break, else other whitespace, never inside a word. The
   whitespace at a split point is kept as it was and is not sent. Each piece or
   batch is one billed call. A detail cut across a split point may be missed
-  (pseudonymisation, not anonymity). Each call numbers placeholders from 1, so a
-  name that means a different detail in a later call is renamed, for example
-  `[PERSON_1_r2]`: every name the model sees means one detail. The same detail keeps its badge across batches: if a later batch
-  finds a detail already badged with the same type, it reuses that badge.
+  (pseudonymisation, not anonymity).
+
+## Conversations: the same label for the same person
+
+A label such as `[PERSON_1]` means the same person in every model call of one
+conversation: in turn 1 and in turn 5, in the first model call of a run and in
+the one after a tool call. A first name alone gets the label of the full name
+when the API links them. The model call and the restore use one label table, so
+the answer is restored with the real details.
+
+**What identifies a conversation.** For each model call the middleware takes the
+first of these that exists:
+
+1. `conversation_id=`, a function `(request) -> str | None` you pass to the
+   middleware (`None` goes on to the next rule).
+2. `conversation_id`, then `thread_id`, then `session_id` in the `configurable`
+   of the runnable config of the run, for example
+   `agent.invoke(..., {"configurable": {"thread_id": "chat-42"}})`. `thread_id`
+   is the key LangGraph checkpointers use, so a threaded agent needs no extra
+   setting.
+3. Nothing: the middleware object has one conversation of its own, shared by all
+   runs that carry no id. Use it only when one agent object serves one
+   conversation. For several end customers, give each a `thread_id`.
+
+An id you give is trusted as yours: two runs with the same id share a table, and
+two different ids never do.
+
+**Where the table lives.** In memory in this process, per conversation id, at
+most `max_conversations` of them (1,000 by default; the least recently used is
+dropped). It is never logged and never put in the model request. Messages
+that were already masked in a conversation are not sent to Opami again. The
+table holds the real details, so store it as carefully as the original text.
+
+**Keeping it.** Memory is gone after a restart. To continue a conversation later:
+
+```python
+middleware = OpamiProtectMiddleware()
+saved = middleware.labels("chat-42")  # a plain dict: json.dumps(saved)
+other = OpamiProtectMiddleware()
+other.load_labels(saved, "chat-42")  # in another process
+middleware.forget("chat-42")  # drop it from memory
+```
+
+Or let the graph keep it: with `OpamiProtectMiddleware(labels_in_state=True)` the
+table is a field of the graph state (`opami_labels`, hidden from the invoke input
+and output), so a LangGraph checkpointer saves it with the thread and a new
+process continues with the same labels. It is stored next to the messages, which
+hold the real text too. When the table in the state and the one in memory
+differ (a rewound checkpoint, another process), the state wins.
+
+Labels from before 0.2.0 looked like `[PERSON_1_r2]` when the same person came
+back in a later call. They no longer exist: a person has one label.
 
 ### What is protected, and what fails closed
 
@@ -123,19 +170,24 @@ has no restore.)
 
 ## Cost
 
-Every model call protects, and bills, the whole conversation again. An agent
-that calls tools makes several model calls per turn, and a long thread sends
-more text each turn, so long agent threads cost more per turn. A long message
-costs one call per 20,000 characters on every model call.
+Every model call masks the texts of the conversation that Opami has not seen
+yet, so a long thread does not bill its old messages again on each turn. An agent
+that calls tools makes several model calls per turn, and each sends its new
+messages: the tool result, for example. The same text sent twice in one
+conversation is masked once. A long message costs one call per 20,000
+characters. A conversation that was loaded from a saved table, or after a
+restart, masks its history once more.
 
 ## Limits
 
-- Python only. A JS version is a separate piece of work.
+- The middleware is for LangChain agents in Python. For JavaScript use `langchain-opami` on npm.
 - Only the agent's own model call is protected. Middleware that calls a model
   of its own (summarization, for example) sends the real text to that model.
 - The restore is an exact match: the model must keep placeholders as written.
 - Under `ainvoke`, a sync `OpamiProtect` client runs in a worker thread; an
-  `AsyncOpamiProtect` client is awaited.
+  `AsyncOpamiProtect` client is awaited. Under `invoke` use a sync client.
+- Streaming: the model's tokens, as `stream_mode="messages"` shows them, are
+  still masked; the restored answer is in the `values` and `updates` streams.
 - Texts are joined with the fixed line `§§ message break §§`; a message that
   contains that line is refused.
 <!-- r63-live-check -->

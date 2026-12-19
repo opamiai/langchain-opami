@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langchain-opami"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hide private data before a prompt reaches the model, and put the real details back in the answer. Opami Protect middleware for LangChain agents."
 readme = "README.md"
 license = "MIT"
@@ -24,7 +24,7 @@ dependencies = [
     "langchain>=1.0,<2",
     "langchain-core>=1.2.5,<2",
     "langgraph>=1.0.10,<2",
-    "opami-protect>=0.1.0,<0.2",
+    "opami-protect>=0.2.0,<0.3",
 ]
 
 [dependency-groups]

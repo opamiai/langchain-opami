@@ -15,7 +15,6 @@ from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, ChatMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
-from opami_protect import Placeholder
 from pydantic import BaseModel, field_validator
 
 from langchain_opami import OpamiProtectError, OpamiProtectMiddleware
@@ -24,9 +23,6 @@ from langchain_opami.middleware import (
     MAX_CHARS,
     REFUSED_OPTION_REASONS,
     REFUSED_OPTIONS,
-    _badge_type,
-    _conflicting_reuses,
-    _replace_all,
     _restore_structured,
 )
 
@@ -39,6 +35,27 @@ def ask(agent: Any, text: str, thread: str = "t") -> dict[str, Any]:
         {"messages": [{"role": "user", "content": text}]},
         {"configurable": {"thread_id": thread}},
     )
+
+
+class StubConversation:
+    """A conversation of the SDK that runs ``fn(text)`` for every protect call."""
+
+    def __init__(self, fn: Any) -> None:
+        self.fn = fn
+        self.labels: dict[str, Any] = {}
+
+    def protect(self, text: str) -> Any:
+        return self.fn(text)
+
+
+class StubClient:
+    """A client whose conversations run ``fn(text)``: for tests of the middleware's guards."""
+
+    def __init__(self, fn: Any) -> None:
+        self.fn = fn
+
+    def conversation(self, labels: Any = None, **options: Any) -> StubConversation:
+        return StubConversation(self.fn)
 
 
 def test_model_gets_only_badged_text_and_answer_has_real_details(client, api_calls):
@@ -155,12 +172,11 @@ def test_placeholder_map_does_not_leak_into_a_second_run(client):
 
 
 def test_refuses_to_send_when_message_boundaries_are_lost():
-    class Client:
-        def protect(self, text: str, **options: Any) -> Any:
-            return SimpleNamespace(text=text.replace(BATCH_SEPARATOR, " "), placeholders=[])
-
+    client = StubClient(
+        lambda text: SimpleNamespace(text=text.replace(BATCH_SEPARATOR, " "), placeholders=[])
+    )
     model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
-    agent = create_agent(model, middleware=[OpamiProtectMiddleware(Client())])  # type: ignore[arg-type]
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])  # type: ignore[arg-type]
     message = HumanMessage(
         content=[{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
     )
@@ -294,9 +310,7 @@ def test_long_conversation_is_protected_in_batches(client, api_calls):
         HumanMessage(content=f"Bruno Costa {filler}"),
         HumanMessage(content=f"Marta Reis {filler} Ana Silva"),
     ]
-    model = ScriptedChatModel(
-        replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")]
-    )
+    model = ScriptedChatModel(replies=[AIMessage(content="[PERSON_1], [PERSON_2], [PERSON_3].")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
 
     result = agent.invoke({"messages": messages})
@@ -305,24 +319,24 @@ def test_long_conversation_is_protected_in_batches(client, api_calls):
     assert all(len(call["text"]) <= MAX_CHARS for call in api_calls)
     sent = model.seen[0]
     assert not any(real in sent for real in REAL)
-    # Each batch numbers from 1; clashes are renamed, so each name means one person.
+    # The label table runs through the batches: one number per person, no renaming.
     assert "[PERSON_1] xxx" in sent
-    assert "[PERSON_1_r2] xxx" in sent
-    assert "[PERSON_1_r3] xxx" in sent
-    # Ana in batch 3 reuses her badge from batch 1; Marta is renamed.
+    assert "[PERSON_2] xxx" in sent
+    assert "[PERSON_3] xxx" in sent
+    assert "_r2" not in sent
+    # Ana in batch 3 keeps her label from batch 1.
     assert json.loads(sent)[2]["content"].endswith("[PERSON_1]")
-    assert "[PERSON_2]" not in sent
-    assert json.loads(sent)[2]["content"].startswith("[PERSON_1_r3] ")
+    assert json.loads(sent)[2]["content"].startswith("[PERSON_3] ")
     assert result["messages"][-1].content == "Ana Silva, Bruno Costa, Marta Reis."
 
 
-def test_same_detail_keeps_its_badge_across_batches(client, api_calls):
+def test_same_detail_keeps_its_label_across_batches(client, api_calls):
     filler = "x" * 12_000
     messages = [
         HumanMessage(content=f"Ana Silva {filler}"),
         HumanMessage(content=f"Bruno Costa {'x' * 6_000} Ana Silva {'x' * 6_000}"),
     ]
-    reply = "[PERSON_1] and [PERSON_1_r2]."
+    reply = "[PERSON_1] and [PERSON_2]."
     for run in ("invoke", "ainvoke"):
         model = ScriptedChatModel(replies=[AIMessage(content=reply)])
         agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
@@ -333,92 +347,15 @@ def test_same_detail_keeps_its_badge_across_batches(client, api_calls):
         sent = json.loads(model.seen[0])
         assert not any(real in model.seen[0] for real in REAL)
         assert sent[0]["content"].startswith("[PERSON_1] ")
-        assert sent[1]["content"].startswith("[PERSON_1_r2] ")
+        assert sent[1]["content"].startswith("[PERSON_2] ")
         assert "[PERSON_1] xxx" in sent[1]["content"]
-        assert "[PERSON_2]" not in model.seen[0]
+        assert "_r2" not in model.seen[0]
         assert result["messages"][-1].content == "Ana Silva and Bruno Costa."
     assert len(api_calls) == 4
 
 
-def _ph(name: str, text: str) -> Placeholder:
-    return Placeholder(placeholder=name, entity_id="e", type=_badge_type(name).lower(), text=text)
-
-
-def _entries(**kw: str) -> list[dict[str, str]]:
-    return [
-        {"placeholder": k, "entity_id": "e", "type": "person", "text": v} for k, v in kw.items()
-    ]
-
-
-def _pairs(merged: list[dict[str, str]]) -> dict[str, str]:
-    return {e["placeholder"]: e["text"] for e in merged}
-
-
-def test_merge_reuses_badge_for_same_detail():  # U1
-    existing = _entries(**{"[PERSON_1]": "Ana Silva"})
-    merged, renames = OpamiProtectMiddleware._merge(
-        existing, [_ph("[PERSON_1]", "Bruno Costa"), _ph("[PERSON_2]", "Ana Silva")]
-    )
-    assert renames == {"[PERSON_1]": "[PERSON_1_r2]", "[PERSON_2]": "[PERSON_1]"}
-    assert _pairs(merged) == {"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Bruno Costa"}
-    assert _replace_all("[PERSON_1] met [PERSON_2]", renames) == "[PERSON_1_r2] met [PERSON_1]"
-
-
-def test_merge_reuse_without_clash():  # U2
-    existing = _entries(**{"[PERSON_1]": "Ana Silva", "[PERSON_2]": "Bruno Costa"})
-    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[PERSON_1]", "Bruno Costa")])
-    assert renames == {"[PERSON_1]": "[PERSON_2]"}
-    assert merged == existing
-
-
-def test_merge_does_not_reuse_across_types():  # U3
-    existing = _entries(**{"[ORGANIZATION_1]": "Lusomar"})
-    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[LOCATION_1]", "Lusomar")])
-    assert renames == {}
-    assert _pairs(merged) == {"[ORGANIZATION_1]": "Lusomar", "[LOCATION_1]": "Lusomar"}
-
-
-def test_merge_reuses_badge_with_r_suffix():  # U4
-    existing = _entries(**{"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Bruno Costa"})
-    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[PERSON_3]", "Bruno Costa")])
-    assert renames == {"[PERSON_3]": "[PERSON_1_r2]"}
-    assert merged == existing
-
-
-def test_merge_reuses_the_earliest_entry():  # U5
-    existing = _entries(**{"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Ana Silva"})
-    merged, renames = OpamiProtectMiddleware._merge(existing, [_ph("[PERSON_4]", "Ana Silva")])
-    assert renames == {"[PERSON_4]": "[PERSON_1]"}
-    assert merged == existing
-
-
-def test_merge_first_entry_per_name_wins():
-    existing = _entries(**{"[PERSON_1]": "Ana Silva"})
-    new = [_ph("[PERSON_1]", "Bruno Costa"), _ph("[PERSON_1]", "Marta Reis")]
-    merged, renames = OpamiProtectMiddleware._merge(existing, new)
-    assert renames == {"[PERSON_1]": "[PERSON_1_r2]"}
-    assert _pairs(merged) == {"[PERSON_1]": "Ana Silva", "[PERSON_1_r2]": "Bruno Costa"}
-
-
-def test_badge_type():  # U6
-    assert _badge_type("[PERSON_1]") == "PERSON"
-    assert _badge_type("[PERSON_1_r2]") == "PERSON"
-    assert _badge_type("[CREDIT_CARD_1]") == "CREDIT_CARD"
-    assert _badge_type("PERSON_1") == "PERSON"
-    assert _badge_type("[EMAIL]") == "EMAIL"
-
-
-def test_conflicting_reuses_guard():  # U7
-    first = {"[PERSON_1]": "Ana", "[PERSON_2]": "Bruno"}
-    assert _conflicting_reuses(first, {"[PERSON_2]": "[PERSON_1]"}, ["[PERSON_2]"]) == {
-        "[PERSON_2]"
-    }
-    swap = {"[PERSON_1]": "[PERSON_1_r2]", "[PERSON_2]": "[PERSON_1]"}
-    assert _conflicting_reuses(first, swap, ["[PERSON_2]"]) == set()
-
-
 def test_batches_fill_up_to_the_limit(client, api_calls):
-    messages = [HumanMessage(content=f"Ana Silva {'y' * 4_000}") for _ in range(10)]
+    messages = [HumanMessage(content=f"Ana Silva {n} {'y' * 4_000}") for n in range(10)]
     model = ScriptedChatModel(replies=[AIMessage(content="ok [PERSON_1]")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
 
@@ -465,16 +402,14 @@ def _check_long_tool_result(model, api_calls, result) -> None:
     sent = model.seen[0]
     assert not any(real in sent for real in REAL)
     assert sent.count("\\n\\n") == 2  # the dump escapes newlines; both split points kept
-    for name in ("[PERSON_1]", "[PERSON_1_r2]", "[PERSON_1_r3]"):
+    for name in ("[PERSON_1]", "[PERSON_2]", "[PERSON_3]"):
         assert name in sent
     assert result["messages"][-1].content == "Ana Silva, Bruno Costa, Marta Reis."
 
 
 def test_single_long_text_is_split_protected_and_rejoined(client, api_calls):
     messages, _text = _long_tool_conversation()
-    model = ScriptedChatModel(
-        replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")]
-    )
+    model = ScriptedChatModel(replies=[AIMessage(content="[PERSON_1], [PERSON_2], [PERSON_3].")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
 
     result = agent.invoke({"messages": messages})
@@ -484,9 +419,7 @@ def test_single_long_text_is_split_protected_and_rejoined(client, api_calls):
 
 def test_single_long_text_through_ainvoke(client, api_calls):
     messages, _text = _long_tool_conversation()
-    model = ScriptedChatModel(
-        replies=[AIMessage(content="[PERSON_1], [PERSON_1_r2], [PERSON_1_r3].")]
-    )
+    model = ScriptedChatModel(replies=[AIMessage(content="[PERSON_1], [PERSON_2], [PERSON_3].")])
     agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
 
     result = asyncio.run(agent.ainvoke({"messages": messages}))
@@ -499,11 +432,16 @@ def test_error_on_a_later_piece_sends_nothing_to_the_model(client, api_calls):
         pass
 
     class FailsSecond:
-        def protect(self, text: str, **options: Any) -> Any:
-            if len(api_calls) == 1:
-                api_calls.append({"text": text})
-                raise Boom("second call failed")
-            return client.protect(text, **options)
+        def conversation(self, labels: Any = None, **options: Any) -> Any:
+            real = client.conversation(labels=labels, **options)
+
+            def protect(text: str) -> Any:
+                if len(api_calls) == 1:
+                    api_calls.append({"text": text})
+                    raise Boom("second call failed")
+                return real.protect(text)
+
+            return StubConversation(protect)
 
     messages, _text = _long_tool_conversation()
     model = ScriptedChatModel(replies=[AIMessage(content="never sent")])
@@ -675,14 +613,12 @@ def test_typed_structured_response_is_restored(client, schema):
 
 
 def test_frozen_dataclass_with_init_false_field_is_restored():
-    placeholders = [
-        {"placeholder": "[PERSON_1]", "entity_id": "e1", "type": "person", "text": "Ana Silva"}
-    ]
+    table = {"entries": [{"placeholder": "[PERSON_1]", "text": "Ana Silva", "type": "person"}]}
     obj = Frozen(name="[PERSON_1]")
     object.__setattr__(obj, "note", "hi [PERSON_1]")
 
     out = OpamiProtectMiddleware._restored(
-        ModelResponse(result=[AIMessage(content="x")], structured_response=obj), placeholders
+        ModelResponse(result=[AIMessage(content="x")], structured_response=obj), table
     ).structured_response
 
     assert type(out) is Frozen
@@ -705,9 +641,7 @@ def test_rejecting_validator_leaves_structured_response_badged(client):
 
 
 def test_nested_types_are_kept():
-    placeholders = [
-        {"placeholder": "[PERSON_1]", "entity_id": "e1", "type": "person", "text": "Ana Silva"}
-    ]
+    table = {"entries": [{"placeholder": "[PERSON_1]", "text": "Ana Silva", "type": "person"}]}
     cases = [
         Outer(name="[PERSON_1]", inner=Address(city="[PERSON_1]")),
         Nested(name="[PERSON_1]", inner=PModel(name="[PERSON_1]", email="e")),
@@ -715,7 +649,7 @@ def test_nested_types_are_kept():
     for obj in cases:
         out = OpamiProtectMiddleware._restored(
             ModelResponse(result=[AIMessage(content="x")], structured_response=obj),
-            placeholders,
+            table,
         ).structured_response
         assert type(out) is type(obj)
         assert type(out.inner) is type(obj.inner)
@@ -735,12 +669,11 @@ LIVE_SPAN = (196, 218)
 
 
 def _echo_stub(seen: list[str]) -> Any:
-    class Client:
-        def protect(self, text: str, **options: Any) -> Any:
-            seen.append(text)
-            return SimpleNamespace(text=text, placeholders=[])
+    def protect(text: str) -> Any:
+        seen.append(text)
+        return SimpleNamespace(text=text, placeholders=[])
 
-    return Client()
+    return StubClient(protect)
 
 
 def test_old_style_separator_overlaps_the_live_detection():
@@ -822,13 +755,14 @@ def test_batching_and_split_back_round_trip_with_the_new_separator():
 
 
 def test_detection_overlapping_the_separator_fails_closed():
-    class Client:
-        def protect(self, text: str, **options: Any) -> Any:
-            # A badge ate the separator, as the live model did to the old one.
-            return SimpleNamespace(text=text.replace(BATCH_SEPARATOR, " [ID_1] "), placeholders=[])
-
+    # A badge ate the separator, as the live model did to the old one.
+    client = StubClient(
+        lambda text: SimpleNamespace(
+            text=text.replace(BATCH_SEPARATOR, " [ID_1] "), placeholders=[]
+        )
+    )
     model = ScriptedChatModel(replies=[AIMessage(content="never reached")])
-    agent = create_agent(model, middleware=[OpamiProtectMiddleware(Client())])  # type: ignore[arg-type]
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])  # type: ignore[arg-type]
     message = HumanMessage(
         content=[{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
     )

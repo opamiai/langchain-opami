@@ -1,0 +1,342 @@
+"""One label per person across the model calls of a conversation (mocked API, no network)."""
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+import httpx
+import pytest
+from conftest import ScriptedChatModel
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from opami_protect import OpamiProtect
+
+from langchain_opami import OpamiProtectMiddleware
+
+NAMES = ["Ana Silva", "Bruno Costa", "Marta Reis"]
+
+
+def ask(agent: Any, text: str, thread: str | None = "t") -> dict[str, Any]:
+    config = {"configurable": {"thread_id": thread}} if thread is not None else {}
+    return agent.invoke({"messages": [{"role": "user", "content": text}]}, config)
+
+
+def build(
+    client: OpamiProtect, replies: list[str], saver: bool = True, **options: Any
+) -> tuple[Any, Any, Any]:
+    model = ScriptedChatModel(replies=[AIMessage(content=r) for r in replies])
+    middleware = OpamiProtectMiddleware(client, **options)
+    agent = create_agent(
+        model, middleware=[middleware], checkpointer=InMemorySaver() if saver else None
+    )
+    return agent, model, middleware
+
+
+def test_same_person_has_one_label_from_turn_1_to_turn_5(client, api_calls):
+    replies = [f"Noted {n}." for n in range(5)]
+    replies[4] = "Please call [PERSON_1] and [PERSON_2]."
+    agent, model, _ = build(client, replies)
+
+    ask(agent, "Ana Silva wrote about invoice 2041.")
+    ask(agent, "Bruno Costa will handle it.")
+    ask(agent, "No news today.")
+    ask(agent, "Still waiting.")
+    last = ask(agent, "Ana Silva called again, Bruno Costa answered.")
+
+    # Turn 5 sends Ana as [PERSON_1] and Bruno as [PERSON_2], as in turns 1 and 2.
+    assert "[PERSON_1] called again, [PERSON_2] answered." in model.seen[4]
+    assert "_r2" not in "".join(model.seen)
+    assert not any(name in "".join(model.seen) for name in NAMES)
+    assert last["messages"][-1].content == "Please call Ana Silva and Bruno Costa."
+    # Messages already masked are not sent again: each call carries only new texts.
+    assert "invoice 2041" not in api_calls[1]["text"]
+    assert "Ana Silva wrote" not in api_calls[4]["text"]
+    assert "Ana Silva called again" in api_calls[4]["text"]
+
+
+def test_a_first_name_alone_reuses_the_label_of_the_full_name(client, api_calls):
+    agent, model, _ = build(client, ["Hello.", "Hello [PERSON_1]."])
+
+    ask(agent, "Marta Reis wants a refund.")
+    result = ask(agent, "Marta called again.")
+
+    assert "[PERSON_1] called again." in model.seen[1]
+    assert "[PERSON_2]" not in model.seen[1]
+    assert result["messages"][-1].content == "Hello Marta Reis."
+    # The table of turn 1 went along with turn 2.
+    assert api_calls[1]["labels"]["entries"][0]["text"] == "Marta Reis"
+
+
+def test_two_threads_never_share_a_table(client, api_calls):
+    agent, model, middleware = build(client, ["Hi [PERSON_1].", "Hi [PERSON_1]."])
+
+    one = ask(agent, "Ana Silva needs help.", thread="one")
+    two = ask(agent, "Bruno Costa needs help.", thread="two")
+
+    assert one["messages"][-1].content == "Hi Ana Silva."
+    assert two["messages"][-1].content == "Hi Bruno Costa."
+    assert "[PERSON_1] needs help." in model.seen[1]
+    # Thread two sent no table of thread one.
+    assert api_calls[1]["labels"] == {}
+    assert "Ana Silva" not in json.dumps(middleware.labels("two"))
+    assert "Bruno Costa" not in json.dumps(middleware.labels("one"))
+
+
+def test_restore_after_several_turns_uses_the_table_of_the_conversation(client):
+    agent, model, _ = build(
+        client, ["ok", "ok", "[PERSON_3] will phone [PERSON_1] and [PERSON_2] on [PHONE_1]."]
+    )
+
+    ask(agent, "Ana Silva opened the case.")
+    ask(agent, "Bruno Costa joined it.")
+    result = ask(agent, "Marta Reis will phone them on 912 345 678.")
+
+    assert result["messages"][-1].content == (
+        "Marta Reis will phone Ana Silva and Bruno Costa on 912 345 678."
+    )
+    assert not any(real in "".join(model.seen) for real in [*NAMES, "912 345 678"])
+
+
+def test_tool_loop_keeps_labels_and_sends_each_text_once(client, api_calls):
+    received: list[str] = []
+
+    @tool
+    def lookup(name: str) -> str:
+        """Look up a customer."""
+        received.append(name)
+        return "Record: Ana Silva, owner Bruno Costa."
+
+    model = ScriptedChatModel(
+        replies=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "lookup", "args": {"name": "[PERSON_1]"}, "id": "c"}],
+            ),
+            AIMessage(content="[PERSON_1] is owned by [PERSON_2]."),
+        ]
+    )
+    agent = create_agent(
+        model,
+        tools=[lookup],
+        middleware=[OpamiProtectMiddleware(client)],
+        checkpointer=InMemorySaver(),
+    )
+
+    result = ask(agent, "Find Ana Silva.")
+
+    assert received == ["Ana Silva"]  # the tool got the real name
+    assert result["messages"][-1].content == "Ana Silva is owned by Bruno Costa."
+    # The question was masked once: the second model call sends the tool call and result only.
+    assert "Find" not in api_calls[1]["text"]
+    assert "[PERSON_1]" in model.seen[1] and "[PERSON_2]" in model.seen[1]
+    assert not any(name in "".join(model.seen) for name in NAMES)
+
+
+def test_streaming_restores_and_keeps_labels(client):
+    agent, model, _ = build(client, ["Hi [PERSON_1].", "Bye [PERSON_1]."])
+    config = {"configurable": {"thread_id": "s"}}
+
+    first = list(
+        agent.stream(
+            {"messages": [{"role": "user", "content": "Ana Silva here."}]},
+            config,
+            stream_mode="values",
+        )
+    )
+    second = list(
+        agent.stream(
+            {"messages": [{"role": "user", "content": "Ana again."}]}, config, stream_mode="updates"
+        )
+    )
+
+    assert first[-1]["messages"][-1].content == "Hi Ana Silva."
+    assert second[-1]["model"]["messages"][-1].content == "Bye Ana Silva."
+    assert "[PERSON_1] again." in model.seen[1]
+
+
+def test_async_invoke_keeps_labels_per_thread(client, api_calls):
+    agent, model, _ = build(client, ["Hi [PERSON_1].", "Hi [PERSON_1]."])
+    config = {"configurable": {"thread_id": "a"}}
+
+    async def run() -> Any:
+        await agent.ainvoke({"messages": [HumanMessage(content="Ana Silva here.")]}, config)
+        return await agent.ainvoke({"messages": [HumanMessage(content="Ana called.")]}, config)
+
+    result = asyncio.run(run())
+
+    assert "[PERSON_1] called." in model.seen[1]
+    assert result["messages"][-1].content == "Hi Ana Silva."
+    assert "Ana Silva here" not in api_calls[1]["text"]
+
+
+def test_a_saved_table_can_be_loaded_into_another_middleware(client):
+    agent, _, middleware = build(client, ["ok"])
+    ask(agent, "Ana Silva and Bruno Costa met.", thread="chat-9")
+    saved = json.loads(json.dumps(middleware.labels("chat-9")))  # a plain, saved dict
+    assert [e["placeholder"] for e in saved["entries"]] == ["[PERSON_1]", "[PERSON_2]"]
+
+    # Another process: no memory of the chat, but the application kept the table.
+    agent2, model2, middleware2 = build(client, ["Call [PERSON_2]."])
+    middleware2.load_labels(saved, "chat-9")
+    result = ask(agent2, "Bruno Costa called.", thread="chat-9")
+
+    assert "[PERSON_2] called." in model2.seen[0]
+    assert result["messages"][-1].content == "Call Bruno Costa."
+    assert middleware2.labels("chat-9")["entries"][:2] == saved["entries"]
+
+
+def test_load_labels_refuses_a_value_that_is_not_a_table(client):
+    middleware = OpamiProtectMiddleware(client)
+    with pytest.raises((TypeError, ValueError)):
+        middleware.load_labels({"entries": "nope"}, "x")
+
+
+def test_the_table_can_live_in_the_graph_state(client, api_calls):
+    saver = InMemorySaver()
+    config = {"configurable": {"thread_id": "kept"}}
+
+    def make(replies: list[str]) -> tuple[Any, Any]:
+        model = ScriptedChatModel(replies=[AIMessage(content=r) for r in replies])
+        mw = OpamiProtectMiddleware(client, labels_in_state=True)
+        return create_agent(model, middleware=[mw], checkpointer=saver), model
+
+    first, _ = make(["ok"])
+    out = first.invoke(
+        {"messages": [{"role": "user", "content": "Ana Silva and Bruno Costa."}]}, config
+    )
+    assert "opami_labels" not in out  # hidden from the invoke output
+    stored = first.get_state(config).values["opami_labels"]
+    assert [e["text"] for e in stored["entries"]] == ["Ana Silva", "Bruno Costa"]
+
+    # A new middleware (a restart) has no memory: the checkpointed table gives the labels.
+    second, model = make(["Call [PERSON_2]."])
+    result = second.invoke(
+        {"messages": [{"role": "user", "content": "Bruno Costa called."}]}, config
+    )
+
+    assert "[PERSON_2] called." in model.seen[0]
+    assert result["messages"][-1].content == "Call Bruno Costa."
+
+
+def test_without_an_id_runs_share_one_conversation_per_middleware(client):
+    agent, model, middleware = build(client, ["ok", "ok"], saver=False)
+
+    ask(agent, "Ana Silva writes.", thread=None)
+    ask(agent, "Bruno Costa writes.", thread=None)
+
+    assert "[PERSON_2] writes." in model.seen[1]
+    assert len(middleware.labels()["entries"]) == 2
+
+
+def test_ids_are_read_from_the_config_in_a_fixed_order(client, api_calls):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 4)
+    middleware = OpamiProtectMiddleware(client)
+    agent = create_agent(model, middleware=[middleware])
+
+    def run(configurable: dict[str, str]) -> None:
+        agent.invoke(
+            {"messages": [HumanMessage(content="Ana Silva writes.")]},
+            {"configurable": configurable},
+        )
+
+    run({"session_id": "s1"})
+    run({"thread_id": "t1", "session_id": "s1"})
+    run({"conversation_id": "c1", "thread_id": "t1"})
+
+    assert middleware.labels("s1")["entries"][0]["text"] == "Ana Silva"
+    assert middleware.labels("t1")["entries"][0]["text"] == "Ana Silva"
+    assert middleware.labels("c1")["entries"][0]["text"] == "Ana Silva"
+    # Each id had its own empty table at its first call.
+    assert [call["labels"] for call in api_calls] == [{}, {}, {}]
+
+
+def test_a_conversation_id_function_wins(client, api_calls):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 2)
+    middleware = OpamiProtectMiddleware(client, conversation_id=lambda request: "mine")
+    agent = create_agent(model, middleware=[middleware])
+
+    for thread, text in (("a", "Ana Silva writes."), ("b", "Ana Silva writes again.")):
+        agent.invoke(
+            {"messages": [HumanMessage(content=text)]},
+            {"configurable": {"thread_id": thread}},
+        )
+
+    assert middleware.labels("mine")["entries"][0]["text"] == "Ana Silva"
+    assert middleware.labels("a") == {} and middleware.labels("b") == {}
+    assert api_calls[1]["labels"]["entries"][0]["text"] == "Ana Silva"
+
+
+def test_conversations_in_memory_are_bounded_and_least_recently_used_goes_first(client):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 4)
+    middleware = OpamiProtectMiddleware(client, max_conversations=2)
+    agent = create_agent(model, middleware=[middleware])
+
+    for thread in ("a", "b", "a", "c"):
+        agent.invoke(
+            {"messages": [HumanMessage(content="Ana Silva writes.")]},
+            {"configurable": {"thread_id": thread}},
+        )
+
+    assert middleware.labels("b") == {}  # the least recently used was dropped
+    assert middleware.labels("a") != {} and middleware.labels("c") != {}
+    middleware.forget("a")
+    assert middleware.labels("a") == {}
+
+
+def test_bad_options_fail_at_construction(client):
+    with pytest.raises(ValueError):
+        OpamiProtectMiddleware(client, max_conversations=0)
+    with pytest.raises(TypeError):
+        OpamiProtectMiddleware(client, no_such_option=1)
+
+
+def test_api_failure_sends_nothing_to_the_model_and_keeps_the_table():
+    state = {"fail": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["fail"]:
+            return httpx.Response(400, json={"error": {"code": "bad", "message": "x"}})
+        from conftest import _detect
+
+        return _detect(request, [])
+
+    client = OpamiProtect(api_key="opk_test_key", _transport=httpx.MockTransport(handler))
+    agent, model, middleware = build(client, ["ok", "never sent"])
+    ask(agent, "Ana Silva writes.")
+    before = middleware.labels("t")
+
+    state["fail"] = True
+    with pytest.raises(Exception):  # noqa: B017 - the SDK's error is passed up unchanged
+        ask(agent, "Bruno Costa writes.")
+
+    assert len(model.seen) == 1  # the second call never reached the model
+    assert middleware.labels("t") == before
+
+
+def test_the_table_is_never_logged_or_shown(client, caplog):
+    caplog.set_level(logging.DEBUG)
+    agent, _, middleware = build(client, ["ok"])
+
+    ask(agent, "Ana Silva writes from ana.silva@lusomar.example.")
+
+    for shown in (caplog.text, repr(vars(middleware)), repr(middleware._conversations)):
+        assert "Ana Silva" not in shown and "ana.silva" not in shown
+
+
+def test_message_tokens_of_a_stream_stay_masked_and_the_final_state_is_restored(client):
+    agent, _, _ = build(client, ["Hi [PERSON_1]."])
+    config = {"configurable": {"thread_id": "m"}}
+
+    chunks = list(
+        agent.stream(
+            {"messages": [{"role": "user", "content": "Ana Silva here."}]},
+            config,
+            stream_mode="messages",
+        )
+    )
+
+    assert [c[0].content for c in chunks] == ["Hi [PERSON_1]."]
+    assert agent.get_state(config).values["messages"][-1].content == "Hi Ana Silva."
