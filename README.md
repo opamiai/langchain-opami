@@ -134,7 +134,12 @@ so a second call sees the table of the first and a label never means two values.
 `max_conversations` of them (1,000 by default; the least recently used idle one is
 dropped, never one that a call is using). It is never logged and never put in the
 model request. Messages that were already masked in a conversation are not sent to
-Opami again. The table holds the real details, so store it as carefully as the
+Opami again; the middleware remembers at most 2,000 of them and 500,000
+characters of masked text per conversation, oldest dropped first, so memory is at
+most `max_conversations` times that plus the tables. A table is capped at the
+API's own limits (5,000 entries, 256 KiB of text): a table over the cap makes the
+call fail with `OpamiProtectError` before the model call, since an entry cannot be
+dropped without breaking the restore. The table holds the real details, so store it as carefully as the
 original text.
 
 **Keeping it.** Memory is gone after a restart. To continue a conversation later:
@@ -154,12 +159,28 @@ after `forget` starts from an empty table), or `"unknown"` when there was none.
 Or let the graph keep it: with `OpamiProtectMiddleware(labels_in_state=True)` the
 table is a field of the graph state (`opami_labels`, hidden from the invoke input
 and output), so a LangGraph checkpointer saves it with the thread and a new
-process continues with the same labels. It is stored next to the messages, which
-hold the real text too. When the table in the state and the one in memory
+process continues with the same labels. **This writes real personal values (names,
+emails) into the graph state, and so into whatever checkpoint store your
+application uses, and into traces that show state. It is off by default.** Protect
+that store like the original messages, which hold the real text too. With no
+thread id the table is still written to the state, so a state you carry yourself
+keeps it. When the table in the state and the one in memory
 differ (a rewound checkpoint, another process), the state wins.
 
-Labels from before 0.2.0 looked like `[PERSON_1_r2]` when the same person came
-back in a later call. They no longer exist: a person has one label.
+`load_labels` accepts only tables of the shape the SDK issues: placeholders such as
+`[PERSON_1]`, text of 1 to 1,000 bytes, at most 5,000 entries and 256 KiB; the whole
+table is refused otherwise. Load only tables you saved yourself.
+
+## Upgrading from 0.1
+
+- Needs `opami-protect>=0.2.0,<0.3` (installed with the package).
+- `labels` is now a refused option (`load_labels` starts a conversation from a table).
+- A run with no `thread_id` gets a fresh table each call: labels are consistent
+  inside the call, not across calls. Pass a `thread_id` to keep them across calls.
+- Labels change: a returning person is no longer `[PERSON_1_r2]`; they keep their
+  first label.
+- Messages already masked in a conversation are not sent again, so a thread costs
+  less per turn.
 
 ### What is protected, and what fails closed
 

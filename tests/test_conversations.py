@@ -536,3 +536,99 @@ def test_the_lock_makes_a_second_concurrent_call_reuse_what_the_first_masked(api
         t.join()
 
     assert len(api_calls) == 1  # without the lock both calls would send the text
+
+
+def test_remembered_texts_are_bounded_by_count_and_by_size(monkeypatch):
+    import langchain_opami.middleware as mw
+
+    monkeypatch.setattr(mw, "MAX_MASKED_TEXTS", 3)
+    monkeypatch.setattr(mw, "MAX_MASKED_CHARS", 10)
+    held = mw._Conversation(object())
+
+    held.remember({"a": "1111", "b": "2222"})
+    held.remember({"c": "3333"})  # 12 characters: the oldest goes first
+    assert list(held.masked) == ["b", "c"] and held.masked_chars == 8
+    held.remember({"d": "4", "e": "5", "f": "6"})  # four texts: over the count of 3
+    assert list(held.masked) == ["d", "e", "f"] and held.masked_chars == 3
+
+
+def test_a_table_over_the_cap_fails_closed_for_that_call(client, monkeypatch):
+    import langchain_opami.middleware as mw
+
+    monkeypatch.setattr(mw, "MAX_TABLE_ENTRIES", 1)
+    agent, model, middleware = build(client, ["ok", "never sent"])
+    ask(agent, "Ana Silva writes.")
+
+    with pytest.raises(mw.OpamiProtectError) as err:
+        ask(agent, "Bruno Costa writes.")
+
+    assert "Ana Silva" not in str(err.value) and "Bruno Costa" not in str(err.value)
+    assert len(model.seen) == 1  # nothing reached the model
+    assert middleware.labels("t")["entries"][0]["text"] == "Ana Silva"  # no entry was dropped
+
+
+def test_a_table_over_the_byte_cap_fails_closed(client, monkeypatch):
+    import langchain_opami.middleware as mw
+
+    monkeypatch.setattr(mw, "MAX_TABLE_BYTES", 5)
+    agent, model, _ = build(client, ["never sent"])
+
+    with pytest.raises(mw.OpamiProtectError):
+        ask(agent, "Ana Silva writes.")
+    assert model.seen == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"entries": [{"placeholder": "the", "text": "Ana Silva"}]},
+        {"entries": [{"placeholder": "[person_1]", "text": "x"}]},
+        {"entries": [{"placeholder": "[PERSON_0]", "text": "x"}]},
+        {"entries": [{"placeholder": "[PERSON_1]", "text": ""}]},
+        {"entries": [{"placeholder": "[PERSON_1]", "text": "x" * 1001}]},
+        {"entries": [{"placeholder": "[PERSON_1]", "text": 5}]},
+        {"entries": [{"placeholder": "[PERSON_1]", "text": "x"}] * 5001},
+        {"entries": [{"placeholder": "[PERSON_1]", "text": "x" * 1000}] * 300},
+    ],
+)
+def test_load_labels_refuses_a_table_that_is_not_one_the_sdk_issues(client, bad):
+    middleware = OpamiProtectMiddleware(client)
+    with pytest.raises((TypeError, ValueError)) as err:
+        middleware.load_labels(bad, "x")
+    assert "Ana Silva" not in str(err.value)
+    assert middleware.labels("x") == {}
+
+
+def test_load_labels_accepts_a_saved_table(client):
+    middleware = OpamiProtectMiddleware(client)
+    middleware.load_labels(
+        {"language": "en", "entries": [{"placeholder": "[PERSON_1]", "text": "Ana", "type": "p"}]},
+        "x",
+    )
+    assert middleware.labels("x")["entries"][0]["text"] == "Ana"
+
+
+def test_a_cancelled_async_call_then_a_new_call_still_gives_unique_labels(api_calls):
+    client = _slow_client(api_calls)
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 3)
+    middleware = OpamiProtectMiddleware(client)
+    agent = create_agent(model, middleware=[middleware])
+    config = {"configurable": {"thread_id": "c"}}
+
+    async def run() -> None:
+        first = asyncio.ensure_future(
+            agent.ainvoke({"messages": [HumanMessage(content="Ana Silva writes.")]}, config)
+        )
+        await asyncio.sleep(0.015)  # the worker thread is inside protect()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await agent.ainvoke({"messages": [HumanMessage(content="Bruno Costa writes.")]}, config)
+
+    asyncio.run(run())
+
+    by_label: dict[str, set[str]] = {}
+    for e in middleware.labels("c")["entries"]:
+        by_label.setdefault(e["placeholder"], set()).add(e["text"])
+    assert all(len(texts) == 1 for texts in by_label.values())
+    assert len(by_label) == 2

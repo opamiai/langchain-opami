@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -512,29 +511,18 @@ def test_refused_options_raise_before_any_call(client, api_calls, name, value):
     assert len(api_calls) == 0
 
 
-# The JS twin's list (langchain-opami-js/src/index.js), in camelCase.
-PINNED_JS_REFUSED = ["output", "seed", "locale", "idempotencyKey", "text", "labels"]
+# The JS twin's list (langchain-opami-js, REFUSED_OPTIONS in src/index.js), in camelCase, as a
+# copy in tests/data/js-refused-options.json. To refresh it, copy that array from the twin's
+# src/index.js after changing it there. The twin's tests compare their list with a copy of ours.
+JS_REFUSED = json.loads((Path(__file__).parent / "data" / "js-refused-options.json").read_text())
 
 
 def _snake(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
-def test_refused_options_match_pinned_js_list():
-    assert set(REFUSED_OPTIONS) == {_snake(n) for n in PINNED_JS_REFUSED}
-
-
-def test_refused_options_match_js_twin_source():
-    root = os.environ.get("LANGCHAIN_OPAMI_JS") or str(
-        Path(__file__).resolve().parents[2] / "langchain-opami-js"
-    )
-    source = Path(root) / "src" / "index.js"
-    if not source.is_file():
-        pytest.skip(f"no langchain-opami-js checkout at {root}")
-    found = re.search(r"const REFUSED_OPTIONS = \[([^\]]*)\]", source.read_text())
-    assert found, "REFUSED_OPTIONS not found in src/index.js"
-    names = re.findall(r"[\"']([^\"']+)[\"']", found.group(1))
-    assert set(REFUSED_OPTIONS) == {_snake(n) for n in names}
+def test_refused_options_match_the_copy_of_the_js_twin_list():
+    assert set(REFUSED_OPTIONS) == {_snake(n) for n in JS_REFUSED}
 
 
 # Typed structured output.

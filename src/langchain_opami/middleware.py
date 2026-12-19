@@ -59,8 +59,17 @@ BATCH_SEPARATOR = "\n§§ message break §§\n"
 # The conversations kept in memory, least recently used dropped beyond this many.
 DEFAULT_MAX_CONVERSATIONS = 1_000
 # The masked texts remembered per conversation (see _Conversation.masked).
-MAX_MASKED_TEXTS = 5_000
-# Name of the graph state field that holds the label table when labels_in_state=True.
+MAX_MASKED_TEXTS = 2_000
+# ... and at most this many characters of masked text per conversation, oldest dropped first.
+MAX_MASKED_CHARS = 500_000
+# The API's own limits for a label table: entries, bytes of entry text in all, bytes per entry.
+MAX_TABLE_ENTRIES = 5_000
+MAX_TABLE_BYTES = 256 * 1024
+MAX_ENTRY_BYTES = 1_000
+# The label the SDK issues: bracketed, upper-case type, number.
+LABEL_RE = re.compile(
+    r"^\[[A-Z][A-Z0-9_]*_[1-9][0-9]*\]$"
+)  # Name of the graph state field that holds the label table when labels_in_state=True.
 STATE_KEY = "opami_labels"
 # The key of the runnable config's ``configurable`` that identifies a conversation, unless
 # the developer names another one or passes a function (``conversation_key``).
@@ -277,6 +286,42 @@ def _set_in(node: Any, path: _Path, text: str) -> Any:
     return {**node, head: _set_in(node[head], rest, text)}
 
 
+def _check_table_size(table: Mapping[str, Any]) -> None:
+    """Fail closed when a label table is over the API's limits. Messages name no value."""
+    entries = table.get("entries") or []
+    size = sum(len(str(e.get("text", "")).encode("utf-8")) for e in entries)
+    if len(entries) > MAX_TABLE_ENTRIES or size > MAX_TABLE_BYTES:
+        raise OpamiProtectError(
+            "The label table of this conversation is over the limit of the Opami API "
+            f"({MAX_TABLE_ENTRIES} entries, {MAX_TABLE_BYTES // 1024} KiB of text), so it "
+            "cannot be kept whole. Refusing to send the messages to the model. "
+            "Start a new conversation (a new thread id, or forget() this one)."
+        )
+
+
+def _check_loaded_table(labels: Any) -> None:
+    """Validate a table that an application loads. Rejects the whole table, naming no value."""
+    if not isinstance(labels, Mapping):
+        raise TypeError(f"labels must be a dict, not {type(labels).__name__}")
+    entries = labels.get("entries") or []
+    if not isinstance(entries, (list, tuple)):
+        raise TypeError("labels.entries must be a list")
+    if len(entries) > MAX_TABLE_ENTRIES:
+        raise ValueError(f"labels has more than {MAX_TABLE_ENTRIES} entries")
+    total = 0
+    for i, e in enumerate(entries):
+        if not isinstance(e, Mapping):
+            raise TypeError(f"labels.entries[{i}] must be a dict")
+        name, text = e.get("placeholder"), e.get("text")
+        if not isinstance(name, str) or not LABEL_RE.match(name):
+            raise ValueError(f"labels.entries[{i}].placeholder is not a label such as [PERSON_1]")
+        if not isinstance(text, str) or not 1 <= len(text.encode("utf-8")) <= MAX_ENTRY_BYTES:
+            raise ValueError(f"labels.entries[{i}].text must be a string of 1 to 1000 bytes")
+        total += len(text.encode("utf-8"))
+    if total > MAX_TABLE_BYTES:
+        raise ValueError(f"labels holds more than {MAX_TABLE_BYTES // 1024} KiB of text")
+
+
 class _LabelsState(AgentState[Any]):
     """Graph state field used when ``labels_in_state=True``: the label table, kept out of
     the invoke input and output but saved by a checkpointer."""
@@ -299,6 +344,7 @@ class _Conversation:
     def __init__(self, conversation: Any) -> None:
         self.conversation = conversation
         self.masked: OrderedDict[str, str] = OrderedDict()
+        self.masked_chars = 0
         # One call at a time runs protect-and-remember on this conversation.
         self.lock = threading.Lock()
         # The store key it was acquired under (None: a conversation of one call, kept nowhere).
@@ -306,10 +352,14 @@ class _Conversation:
 
     def remember(self, masked: Mapping[str, str]) -> None:
         for key, value in masked.items():
+            self.masked_chars -= len(self.masked.pop(key, ""))
             self.masked[key] = value
-            self.masked.move_to_end(key)
-        while len(self.masked) > MAX_MASKED_TEXTS:
-            self.masked.popitem(last=False)
+            self.masked_chars += len(value)
+        while self.masked and (
+            len(self.masked) > MAX_MASKED_TEXTS or self.masked_chars > MAX_MASKED_CHARS
+        ):
+            _key, dropped = self.masked.popitem(last=False)
+            self.masked_chars -= len(dropped)
 
 
 def _restorer(table: Mapping[str, Any]) -> Callable[[str], str]:
@@ -543,6 +593,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
         ``ValueError`` when there is no id and ``shared_conversation`` is off. Calls
         running now keep the table they started with.
         """
+        _check_loaded_table(labels)
         key = self._stored(conversation_id)
         if key is None:
             raise ValueError("load_labels needs a conversation id, or shared_conversation=True.")
@@ -807,6 +858,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
                     self._apply(separator, batch, result, badged)
                 masked = self._finish(held, keys, known, sent, badged, layout)
                 table = held.conversation.labels
+                _check_table_size(table)
             return self._answer(handler(self._badged_request(request, slots, masked)), table)
         finally:
             self._release(held)
@@ -822,6 +874,10 @@ class OpamiProtectMiddleware(AgentMiddleware):
         slots, held = opened
         try:
             # Polling, so a cancelled call never leaves the lock taken and the loop never blocks.
+            # If a call is cancelled while its worker thread still runs protect(), this lock is
+            # released early. That is safe: the SDK conversation has its own lock and swaps its
+            # table whole, so the next call waits behind that thread and labels stay unique. The
+            # cancelled call's texts are only missing from the masked-text cache (sent again).
             while not held.lock.acquire(blocking=False):
                 await asyncio.sleep(0.002)
             try:
@@ -839,6 +895,7 @@ class OpamiProtectMiddleware(AgentMiddleware):
                     self._apply(separator, batch, result, badged)
                 masked = self._finish(held, keys, known, sent, badged, layout)
                 table = held.conversation.labels
+                _check_table_size(table)
             finally:
                 held.lock.release()
             response = await handler(self._badged_request(request, slots, masked))
