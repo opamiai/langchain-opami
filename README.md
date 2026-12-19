@@ -52,8 +52,9 @@ protected too.
 ```python
 OpamiProtectMiddleware(
     client=None, *, apply_to_input=True, apply_to_tool_results=True,
-    allow_unprotected_blocks=False, conversation_id=None,
-    max_conversations=1000, labels_in_state=False, **protect_options,
+    allow_unprotected_blocks=False, conversation_key="thread_id",
+    shared_conversation=False, max_conversations=1000, labels_in_state=False,
+    **protect_options,
 )
 ```
 
@@ -66,6 +67,8 @@ the middleware, whatever their value:
 - `seed`: it would repeat across the calls of a run.
 - `locale`: it only shapes replace mode, which the middleware never uses.
 - `idempotency_key`: the API refuses a key together with a label table.
+- `labels`: the middleware keeps the table of each conversation; to start from a
+  saved one use `load_labels()`.
 - `text`: the middleware sets the text of each call itself.
 
 (For replace mode call `client.detect(output="replace")` yourself; it
@@ -101,28 +104,38 @@ the one after a tool call. A first name alone gets the label of the full name
 when the API links them. The model call and the restore use one label table, so
 the answer is restored with the real details.
 
-**What identifies a conversation.** For each model call the middleware takes the
-first of these that exists:
+**What identifies a conversation.** The `thread_id` in the `configurable` of the
+runnable config of the run, for example
+`agent.invoke(..., {"configurable": {"thread_id": "chat-42"}})`. It is LangGraph's
+own conversation id, so a threaded agent needs no extra setting. The table is kept
+under `thread_id:chat-42`. Nothing else is read: an id under another name, such as
+`conversation_id` or `session_id`, is ignored, so a value a client sends under
+another name cannot pick or override a conversation. To use another source, name it
+in code: `conversation_key="session_id"` (another `configurable` key) or
+`conversation_key=lambda request: ...` (a function that returns the id, or
+`None`).
 
-1. `conversation_id=`, a function `(request) -> str | None` you pass to the
-   middleware (`None` goes on to the next rule).
-2. `conversation_id`, then `thread_id`, then `session_id` in the `configurable`
-   of the runnable config of the run, for example
-   `agent.invoke(..., {"configurable": {"thread_id": "chat-42"}})`. `thread_id`
-   is the key LangGraph checkpointers use, so a threaded agent needs no extra
-   setting.
-3. Nothing: the middleware object has one conversation of its own, shared by all
-   runs that carry no id. Use it only when one agent object serves one
-   conversation. For several end customers, give each a `thread_id`.
+**The id must come from your server, never from end-user input.** Whoever can
+choose the id can read that conversation's labels, and so the real details in it.
+Two runs with the same id share one table, and two different ids never do.
 
-An id you give is trusted as yours: two runs with the same id share a table, and
-two different ids never do.
+**A run with no id** gets a fresh conversation for that call only. Labels are
+consistent inside the call, nothing is kept, and nothing is shared with other runs
+(this is how 0.1.x worked). If you want all runs with no id to share one table,
+pass `shared_conversation=True`. That puts every user of this middleware object in
+one conversation: their real details go into one table, and one user's labels can
+be restored into another user's answer. Use it only when one agent object serves
+one conversation.
 
-**Where the table lives.** In memory in this process, per conversation id, at
-most `max_conversations` of them (1,000 by default; the least recently used is
-dropped). It is never logged and never put in the model request. Messages
-that were already masked in a conversation are not sent to Opami again. The
-table holds the real details, so store it as carefully as the original text.
+Calls on one conversation run one after another, from masking to storing the table,
+so a second call sees the table of the first and a label never means two values.
+
+**Where the table lives.** In memory in this process, per id, at most
+`max_conversations` of them (1,000 by default; the least recently used idle one is
+dropped, never one that a call is using). It is never logged and never put in the
+model request. Messages that were already masked in a conversation are not sent to
+Opami again. The table holds the real details, so store it as carefully as the
+original text.
 
 **Keeping it.** Memory is gone after a restart. To continue a conversation later:
 

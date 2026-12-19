@@ -513,7 +513,7 @@ def test_refused_options_raise_before_any_call(client, api_calls, name, value):
 
 
 # The JS twin's list (langchain-opami-js/src/index.js), in camelCase.
-PINNED_JS_REFUSED = ["output", "seed", "locale", "idempotencyKey", "text"]
+PINNED_JS_REFUSED = ["output", "seed", "locale", "idempotencyKey", "text", "labels"]
 
 
 def _snake(name: str) -> str:

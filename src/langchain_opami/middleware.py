@@ -47,6 +47,8 @@ REFUSED_OPTION_REASONS: dict[str, str] = {
     "idempotency_key": "it makes several protect calls, and the API refuses a key that is "
     "reused; the client makes a new key for each call",
     "text": "the middleware sets the text of each call itself",
+    "labels": "the middleware keeps the label table of each conversation itself; to start from a "
+    "saved table use load_labels()",
 }
 REFUSED_OPTIONS: tuple[str, ...] = tuple(REFUSED_OPTION_REASONS)
 
@@ -60,8 +62,12 @@ DEFAULT_MAX_CONVERSATIONS = 1_000
 MAX_MASKED_TEXTS = 5_000
 # Name of the graph state field that holds the label table when labels_in_state=True.
 STATE_KEY = "opami_labels"
-# Keys of the runnable config's ``configurable`` that identify a conversation, in order.
-CONVERSATION_ID_KEYS = ("conversation_id", "thread_id", "session_id")
+# The key of the runnable config's ``configurable`` that identifies a conversation, unless
+# the developer names another one or passes a function (``conversation_key``).
+DEFAULT_CONVERSATION_KEY = "thread_id"
+# Store key of the conversation shared by runs with no id (``shared_conversation=True``).
+# Stored ids always contain a colon, so this cannot collide with one.
+_SHARED = "shared"
 
 # Block types that carry no text for the model to read; they pass through untouched.
 _MEDIA_TYPES = frozenset({"image", "image_url", "audio", "input_audio", "video"})
@@ -293,6 +299,10 @@ class _Conversation:
     def __init__(self, conversation: Any) -> None:
         self.conversation = conversation
         self.masked: OrderedDict[str, str] = OrderedDict()
+        # One call at a time runs protect-and-remember on this conversation.
+        self.lock = threading.Lock()
+        # Calls using it now: such a conversation is never evicted from the store.
+        self.users = 0
 
     def remember(self, masked: Mapping[str, str]) -> None:
         for key, value in masked.items():
@@ -332,24 +342,29 @@ class OpamiProtectMiddleware(AgentMiddleware):
 
     One conversation keeps one label table: the same person, company or project gets
     the same label (``[PERSON_1]``) in every model call of that conversation, and a
-    message masked before is not sent again. What identifies a conversation, in this
-    order:
+    message masked before is not sent again. The conversation of a model call is the one
+    named by ``thread_id`` in the ``configurable`` of the runnable config of the run
+    (LangGraph's own conversation id), stored under ``thread_id:<value>``. The
+    application may name another key (``conversation_key="session_id"``) or pass a
+    function ``(request) -> str | None`` (``conversation_key=fn``) in code. No other key is
+    read, so an id sent by a client under another name is ignored.
 
-    1. ``conversation_id``, when you pass a function: ``conversation_id(request)`` returns
-       the id, or ``None`` to go on to the next rule.
-    2. ``conversation_id``, then ``thread_id``, then ``session_id`` in the
-       ``configurable`` of the runnable config of the run (``thread_id`` is the key
-       LangGraph checkpointers use).
-    3. Nothing: the middleware object has one conversation of its own, shared by every
-       run that carries no id. Give each end customer a ``thread_id`` unless one agent
-       object serves one conversation only.
+    **The id must come from your server, never from end-user input**: whoever can choose
+    the id can read that conversation's labels. Two runs with the same id share a table
+    and two ids never do.
 
-    An id you supply is trusted as your own: two runs with the same id share one table,
-    two ids never do. The tables live in memory in this process, at most
-    ``max_conversations`` of them (least recently used dropped), and are never logged.
-    Read one with ``labels(id)`` and load one with ``load_labels(labels, id)`` to keep it
-    in your own store, or pass ``labels_in_state=True`` to keep it in the graph state, so
-    that a LangGraph checkpointer saves it with the thread.
+    With no id, the call gets a fresh conversation that is used for that call only and
+    kept nowhere: labels are consistent inside the call and nothing is shared. Pass
+    ``shared_conversation=True`` to give all runs with no id one table kept on this
+    object: then every such run, of any user, shares that table and its real details.
+
+    Calls on one conversation run one after another (one lock per conversation) from
+    masking to storing the table, so a second call sees the table of the first. The tables
+    live in memory in this process, at most ``max_conversations`` of them (least recently
+    used dropped, never one that a call is using), and are never logged. Read one with
+    ``labels(id)`` and load one with ``load_labels(labels, id)`` to keep it in your own
+    store, or pass ``labels_in_state=True`` to keep it in the graph state, so that a
+    LangGraph checkpointer saves it with the thread.
 
     The table holds the real details: store it as carefully as the original text.
     Placeholders are pseudonymisation, not anonymity.
@@ -365,8 +380,10 @@ class OpamiProtectMiddleware(AgentMiddleware):
             block in a user or tool message raises ``OpamiProtectError`` before
             the model call, because it could carry real details. Set True to let
             such blocks reach the model unmasked. Default False.
-        conversation_id: A function ``(request) -> str | None`` that names the
-            conversation of a model call. Default None: use the config keys above.
+        conversation_key: The ``configurable`` key that holds the conversation id
+            (default ``"thread_id"``), or a function ``(request) -> str | None``.
+        shared_conversation: Give runs with no id one shared conversation. Default
+            False: such runs get a fresh conversation each.
         max_conversations: How many conversations to keep in memory. Default 1,000.
         labels_in_state: Keep the label table in the graph state (field
             ``opami_labels``, hidden from the invoke input and output) so that a
@@ -378,8 +395,8 @@ class OpamiProtectMiddleware(AgentMiddleware):
             with ``ValueError`` at construction, whatever their value: ``output``
             (only placeholders can be restored), ``seed`` (it would repeat across
             calls), ``locale`` (it only shapes replace mode), ``idempotency_key``
-            (the API refuses a key with a label table) and ``text`` (the middleware
-            sets it).
+            (the API refuses a key with a label table), ``labels`` (use
+            ``load_labels``) and ``text`` (the middleware sets it).
     """
 
     def __init__(
@@ -389,7 +406,8 @@ class OpamiProtectMiddleware(AgentMiddleware):
         apply_to_input: bool = True,
         apply_to_tool_results: bool = True,
         allow_unprotected_blocks: bool = False,
-        conversation_id: Callable[[ModelRequest], str | None] | None = None,
+        conversation_key: str | Callable[[ModelRequest], str | None] = DEFAULT_CONVERSATION_KEY,
+        shared_conversation: bool = False,
         max_conversations: int = DEFAULT_MAX_CONVERSATIONS,
         labels_in_state: bool = False,
         **protect_options: Any,
@@ -407,7 +425,9 @@ class OpamiProtectMiddleware(AgentMiddleware):
         self._apply_to_tool_results = apply_to_tool_results
         self._allow_unprotected = allow_unprotected_blocks
         self._options = dict(protect_options)
-        self._id_of = conversation_id
+        self._source = conversation_key
+        self._source_name = conversation_key if isinstance(conversation_key, str) else "custom"
+        self._shared = shared_conversation
         self._max_conversations = max_conversations
         self._conversations: OrderedDict[str | None, _Conversation] = OrderedDict()
         self._lock = threading.Lock()
@@ -425,66 +445,98 @@ class OpamiProtectMiddleware(AgentMiddleware):
 
     # 0. Conversations: which one a model call belongs to, and its table.
 
+    def _stored(self, conversation_id: str | None) -> str | None:
+        """The store key of an application id (None: the shared conversation, if enabled)."""
+        if conversation_id is None or conversation_id == "":
+            return _SHARED if self._shared else None
+        return f"{self._source_name}:{conversation_id}"
+
     def _key(self, request: ModelRequest) -> str | None:
-        """The id of the conversation of this model call, or None for the shared one."""
-        if self._id_of is not None:
-            found = self._id_of(request)
-            if found is not None:
-                return str(found)
-        try:
-            configurable = get_config().get("configurable") or {}
-        except RuntimeError:  # outside a LangGraph run
-            return None
-        for name in CONVERSATION_ID_KEYS:
-            value = configurable.get(name)
-            if value is not None and value != "":
-                return str(value)
-        return None
+        """The store key of the conversation of this model call, or None when it has no id."""
+        if callable(self._source):
+            value = self._source(request)
+        else:
+            try:
+                value = (get_config().get("configurable") or {}).get(self._source)
+            except RuntimeError:  # outside a LangGraph run
+                value = None
+        return self._stored(None if value is None else str(value))
 
-    def _conversation(
-        self, key: str | None, saved: Mapping[str, Any] | None = None
-    ) -> _Conversation:
-        """The conversation of ``key``: from memory, else new (from ``saved`` if given).
+    def _acquire(self, key: str | None, saved: Mapping[str, Any] | None = None) -> _Conversation:
+        """The conversation of ``key``, marked as in use until ``_release``.
 
-        ``saved`` is the table found in the graph state. It replaces the table in memory
-        when it holds other entries (a rewound checkpoint, another process).
+        From memory, else new (from ``saved`` if given). No key: a fresh conversation
+        that is not stored. ``saved`` is the table found in the graph state; it replaces
+        the one in memory when it holds other entries and no call is using that one.
         """
+        if key is None:
+            alone = _Conversation(self._client.conversation(labels=saved, **self._options))
+            alone.users = 1
+            return alone
         with self._lock:
-            held = self._conversations.get(key)
-            if held is not None and (not saved or held.conversation.labels == dict(saved)):
-                self._conversations.move_to_end(key)
-                return held
-            held = _Conversation(self._client.conversation(labels=saved, **self._options))
-            self._conversations[key] = held
+            found = self._conversations.get(key)
+            held: _Conversation = found  # type: ignore[assignment]
+            if found is None or (
+                saved and found.users == 0 and found.conversation.labels != dict(saved)
+            ):
+                held = _Conversation(self._client.conversation(labels=saved, **self._options))
+                self._conversations[key] = held
             self._conversations.move_to_end(key)
-            while len(self._conversations) > self._max_conversations:
-                self._conversations.popitem(last=False)
+            held.users += 1
+            self._evict()
             return held
+
+    def _release(self, held: _Conversation) -> None:
+        with self._lock:
+            held.users -= 1
+            self._evict()
+
+    def _evict(self) -> None:
+        """Drop the least recently used conversations beyond the bound, skipping any in use.
+        Called with the lock held."""
+        for key in list(self._conversations):
+            if len(self._conversations) <= self._max_conversations:
+                break
+            if self._conversations[key].users == 0:
+                del self._conversations[key]
 
     def labels(self, conversation_id: str | None = None) -> dict[str, Any]:
         """The label table of a conversation as a plain dict that ``json.dumps`` accepts.
 
-        ``conversation_id`` is the ``thread_id`` (or other id) you gave the run; ``None``
-        is the conversation shared by runs without an id. An unknown id gives ``{}``.
-        The table holds the real details: store it as carefully as the original text.
+        ``conversation_id`` is the id your application gave the run (the ``thread_id``);
+        ``None`` is the shared conversation (``shared_conversation=True``). An unknown id
+        gives ``{}``. The table holds the real details: store it as carefully as the
+        original text.
         """
         with self._lock:
-            held = self._conversations.get(conversation_id)
+            held = self._conversations.get(self._stored(conversation_id) or "")
         return held.conversation.labels if held is not None else {}
 
     def load_labels(self, labels: Mapping[str, Any], conversation_id: str | None = None) -> None:
         """Start (or replace) a conversation from a saved table, from ``labels(id)``.
 
-        Raises ``TypeError`` or ``ValueError`` when ``labels`` is not a table.
+        Raises ``TypeError`` or ``ValueError`` when ``labels`` is not a table, and
+        ``ValueError`` when there is no id and ``shared_conversation`` is off.
         """
+        key = self._stored(conversation_id)
+        if key is None:
+            raise ValueError("load_labels needs a conversation id, or shared_conversation=True.")
+        fresh = _Conversation(self._client.conversation(labels=labels, **self._options))
         with self._lock:
-            self._conversations.pop(conversation_id, None)
-        self._conversation(conversation_id, labels)
+            old = self._conversations.get(key)
+            if old is not None:
+                fresh.users = old.users
+            self._conversations[key] = fresh
+            self._conversations.move_to_end(key)
+            self._evict()
 
     def forget(self, conversation_id: str | None = None) -> None:
         """Drop the table of a conversation from memory (the end of a chat)."""
+        key = self._stored(conversation_id)
         with self._lock:
-            self._conversations.pop(conversation_id, None)
+            held = self._conversations.get(key or "")
+            if held is not None and held.users == 0:
+                del self._conversations[key or ""]
 
     # 1. Find the texts to protect.
 
@@ -608,19 +660,29 @@ class OpamiProtectMiddleware(AgentMiddleware):
         return request.override(messages=new_messages)
 
     @staticmethod
-    def _unseen(held: _Conversation, texts: list[str]) -> tuple[list[str], list[str]]:
-        """The digest of each text, and the texts (once each) that are not masked yet."""
+    def _unseen(
+        held: _Conversation, texts: list[str]
+    ) -> tuple[list[str], list[str], dict[str, str]]:
+        """The digest of each text, the texts (once each) that are not masked yet, and the
+        masked text already known for the others (copied now, so later changes cannot
+        remove it)."""
         keys = [_digest(t) for t in texts]
         todo: dict[str, str] = {}
+        known: dict[str, str] = {}
         for key, text in zip(keys, texts, strict=True):
-            if key not in held.masked and key not in todo:
+            if key in known or key in todo:
+                continue
+            if key in held.masked:
+                known[key] = held.masked[key]
+            else:
                 todo[key] = text
-        return keys, list(todo.values())
+        return keys, list(todo.values()), known
 
     @staticmethod
     def _finish(
         held: _Conversation,
         keys: list[str],
+        known: dict[str, str],
         sent: list[str],
         badged: list[str | None],
         layout: list[list[tuple[int | None, str]]],
@@ -633,8 +695,9 @@ class OpamiProtectMiddleware(AgentMiddleware):
                 strict=True,
             )
         )
-        held.remember(fresh)
-        return [fresh[k] if k in fresh else held.masked[k] for k in keys]
+        masked = [fresh[k] if k in fresh else known[k] for k in keys]
+        held.remember({**known, **fresh})
+        return masked
 
     # 3. Restore the response.
 
@@ -665,9 +728,8 @@ class OpamiProtectMiddleware(AgentMiddleware):
             structured = _restore_structured(structured, fn)
         return dataclasses.replace(response, result=result, structured_response=structured)
 
-    def _answer(self, response: Any, held: _Conversation) -> Any:
+    def _answer(self, response: Any, table: Mapping[str, Any]) -> Any:
         """The restored response, with the label table added to the state if asked."""
-        table = held.conversation.labels
         restored = self._restored(response, table)
         if not self._labels_in_state or not isinstance(restored, ModelResponse):
             return restored
@@ -675,53 +737,77 @@ class OpamiProtectMiddleware(AgentMiddleware):
         from langgraph.types import Command
 
         return ExtendedModelResponse(
-            model_response=restored, command=Command(update={STATE_KEY: table})
+            model_response=restored, command=Command(update={STATE_KEY: dict(table)})
         )
 
-    def _prepare(self, request: ModelRequest) -> tuple[Any, ...] | None:
+    def _open(self, request: ModelRequest) -> tuple[list[tuple[_Slot, str]], _Conversation] | None:
         slots = self._slots(request.messages)
         if not slots:
             return None
         saved: Any = request.state.get(STATE_KEY) if self._labels_in_state else None
-        held = self._conversation(self._key(request), saved)
-        keys, sent = self._unseen(held, [t for _slot, t in slots])
+        return slots, self._acquire(self._key(request), saved)
+
+    def _masking_plan(self, held: _Conversation, slots: list[tuple[_Slot, str]]) -> tuple[Any, ...]:
+        keys, sent, known = self._unseen(held, [t for _slot, t in slots])
         texts, layout = self._pieces(sent)
         separator, batches = self._batches(texts)
-        return slots, held, keys, sent, texts, layout, separator, batches
+        return keys, known, sent, texts, layout, separator, batches
 
     def wrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> Any:
-        prepared = self._prepare(request)
-        if prepared is None:
+        opened = self._open(request)
+        if opened is None:
             return handler(request)
-        slots, held, keys, sent, texts, layout, separator, batches = prepared
-        badged: list[str | None] = [None] * len(texts)
-        for batch in batches:
-            result = held.conversation.protect(separator.join(texts[n] for n in batch))
-            self._apply(separator, batch, result, badged)
-        masked = self._finish(held, keys, sent, badged, layout)
-        return self._answer(handler(self._badged_request(request, slots, masked)), held)
+        slots, held = opened
+        try:
+            with held.lock:  # protect, remember and the table snapshot are one step
+                keys, known, sent, texts, layout, separator, batches = self._masking_plan(
+                    held, slots
+                )
+                badged: list[str | None] = [None] * len(texts)
+                for batch in batches:
+                    result = held.conversation.protect(separator.join(texts[n] for n in batch))
+                    self._apply(separator, batch, result, badged)
+                masked = self._finish(held, keys, known, sent, badged, layout)
+                table = held.conversation.labels
+            return self._answer(handler(self._badged_request(request, slots, masked)), table)
+        finally:
+            self._release(held)
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> Any:
-        prepared = self._prepare(request)
-        if prepared is None:
+        opened = self._open(request)
+        if opened is None:
             return await handler(request)
-        slots, held, keys, sent, texts, layout, separator, batches = prepared
-        badged: list[str | None] = [None] * len(texts)
-        protect = held.conversation.protect
-        for batch in batches:
-            joined = separator.join(texts[n] for n in batch)
-            if inspect.iscoroutinefunction(protect):
-                result = await protect(joined)
-            else:
-                result = await asyncio.to_thread(protect, joined)
-            self._apply(separator, batch, result, badged)
-        masked = self._finish(held, keys, sent, badged, layout)
-        return self._answer(await handler(self._badged_request(request, slots, masked)), held)
+        slots, held = opened
+        try:
+            # Polling, so a cancelled call never leaves the lock taken and the loop never blocks.
+            while not held.lock.acquire(blocking=False):
+                await asyncio.sleep(0.002)
+            try:
+                keys, known, sent, texts, layout, separator, batches = self._masking_plan(
+                    held, slots
+                )
+                badged: list[str | None] = [None] * len(texts)
+                protect = held.conversation.protect
+                for batch in batches:
+                    joined = separator.join(texts[n] for n in batch)
+                    if inspect.iscoroutinefunction(protect):
+                        result = await protect(joined)
+                    else:
+                        result = await asyncio.to_thread(protect, joined)
+                    self._apply(separator, batch, result, badged)
+                masked = self._finish(held, keys, known, sent, badged, layout)
+                table = held.conversation.labels
+            finally:
+                held.lock.release()
+            response = await handler(self._badged_request(request, slots, masked))
+            return self._answer(response, table)
+        finally:
+            self._release(held)

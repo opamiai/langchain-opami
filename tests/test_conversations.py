@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -221,8 +223,35 @@ def test_the_table_can_live_in_the_graph_state(client, api_calls):
     assert result["messages"][-1].content == "Call Bruno Costa."
 
 
-def test_without_an_id_runs_share_one_conversation_per_middleware(client):
-    agent, model, middleware = build(client, ["ok", "ok"], saver=False)
+def test_without_an_id_each_call_gets_its_own_conversation_and_nothing_is_kept(client, api_calls):
+    # One middleware serves two users who sent no thread id.
+    model = ScriptedChatModel(
+        replies=[AIMessage(content="Hi [PERSON_1]."), AIMessage(content="Hi [PERSON_1].")]
+    )
+    middleware = OpamiProtectMiddleware(client)
+    agent = create_agent(model, middleware=[middleware])
+
+    first = agent.invoke({"messages": [HumanMessage(content="Ana Silva writes.")]})
+    second = agent.invoke({"messages": [HumanMessage(content="Bruno Costa writes.")]})
+
+    assert first["messages"][-1].content == "Hi Ana Silva."
+    assert second["messages"][-1].content == "Hi Bruno Costa."  # never Ana
+    assert api_calls[1]["labels"] == {}
+    assert middleware.labels() == {} and middleware._conversations == {}
+
+
+def test_a_label_is_consistent_inside_a_call_without_an_id(client):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")])
+    agent = create_agent(model, middleware=[OpamiProtectMiddleware(client)])
+    messages = [HumanMessage(content="Ana Silva writes."), HumanMessage(content="Ana Silva again.")]
+
+    agent.invoke({"messages": messages})
+
+    assert "[PERSON_1] writes." in model.seen[0] and "[PERSON_1] again." in model.seen[0]
+
+
+def test_shared_conversation_is_an_explicit_opt_in(client):
+    agent, model, middleware = build(client, ["ok", "ok"], saver=False, shared_conversation=True)
 
     ask(agent, "Ana Silva writes.", thread=None)
     ask(agent, "Bruno Costa writes.", thread=None)
@@ -231,42 +260,133 @@ def test_without_an_id_runs_share_one_conversation_per_middleware(client):
     assert len(middleware.labels()["entries"]) == 2
 
 
-def test_ids_are_read_from_the_config_in_a_fixed_order(client, api_calls):
-    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 4)
+def test_only_the_thread_id_is_read_by_default(client, api_calls):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 3)
     middleware = OpamiProtectMiddleware(client)
     agent = create_agent(model, middleware=[middleware])
 
-    def run(configurable: dict[str, str]) -> None:
+    def run(text: str, configurable: dict[str, str]) -> None:
+        agent.invoke({"messages": [HumanMessage(content=text)]}, {"configurable": configurable})
+
+    run("Ana Silva one.", {"thread_id": "t1"})
+    # Ids of other kinds are ignored: a client cannot choose a conversation with them.
+    run("Bruno Costa two.", {"conversation_id": "t1", "session_id": "t1"})
+    run("Marta Reis three.", {"thread_id": "t1", "conversation_id": "other"})
+
+    assert api_calls[1]["labels"] == {}  # no thread id: a fresh conversation
+    assert [e["text"] for e in middleware.labels("t1")["entries"]] == ["Ana Silva", "Marta Reis"]
+    assert list(middleware._conversations) == ["thread_id:t1"]  # keyed by its source
+
+
+def test_another_key_is_named_in_code(client):
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 2)
+    middleware = OpamiProtectMiddleware(client, conversation_key="session_id")
+    agent = create_agent(model, middleware=[middleware])
+
+    for configurable in ({"session_id": "s1", "thread_id": "x"}, {"thread_id": "x"}):
         agent.invoke(
             {"messages": [HumanMessage(content="Ana Silva writes.")]},
             {"configurable": configurable},
         )
 
-    run({"session_id": "s1"})
-    run({"thread_id": "t1", "session_id": "s1"})
-    run({"conversation_id": "c1", "thread_id": "t1"})
-
     assert middleware.labels("s1")["entries"][0]["text"] == "Ana Silva"
-    assert middleware.labels("t1")["entries"][0]["text"] == "Ana Silva"
-    assert middleware.labels("c1")["entries"][0]["text"] == "Ana Silva"
-    # Each id had its own empty table at its first call.
-    assert [call["labels"] for call in api_calls] == [{}, {}, {}]
+    assert list(middleware._conversations) == ["session_id:s1"]
 
 
-def test_a_conversation_id_function_wins(client, api_calls):
+def test_a_function_can_name_the_conversation(client, api_calls):
     model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 2)
-    middleware = OpamiProtectMiddleware(client, conversation_id=lambda request: "mine")
+    middleware = OpamiProtectMiddleware(client, conversation_key=lambda request: "mine")
     agent = create_agent(model, middleware=[middleware])
 
     for thread, text in (("a", "Ana Silva writes."), ("b", "Ana Silva writes again.")):
         agent.invoke(
-            {"messages": [HumanMessage(content=text)]},
-            {"configurable": {"thread_id": thread}},
+            {"messages": [HumanMessage(content=text)]}, {"configurable": {"thread_id": thread}}
         )
 
     assert middleware.labels("mine")["entries"][0]["text"] == "Ana Silva"
     assert middleware.labels("a") == {} and middleware.labels("b") == {}
     assert api_calls[1]["labels"]["entries"][0]["text"] == "Ana Silva"
+
+
+def _slow_client(api_calls: list[dict[str, Any]]) -> OpamiProtect:
+    from conftest import _detect
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.05)  # let a concurrent call run into this one
+        return _detect(request, api_calls)
+
+    return OpamiProtect(api_key="opk_test_key", _transport=httpx.MockTransport(handler))
+
+
+def _assert_one_value_per_label(middleware: Any, thread: str) -> None:
+    entries = middleware.labels(thread)["entries"]
+    by_label: dict[str, set[str]] = {}
+    for e in entries:
+        by_label.setdefault(e["placeholder"], set()).add(e["text"])
+    assert sorted(by_label) == ["[PERSON_1]", "[PERSON_2]"]
+    assert all(len(texts) == 1 for texts in by_label.values())
+
+
+def test_two_concurrent_calls_on_one_conversation_share_one_table(api_calls):
+    client = _slow_client(api_calls)
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 2)
+    middleware = OpamiProtectMiddleware(client)
+    agent = create_agent(model, middleware=[middleware])
+    config = {"configurable": {"thread_id": "c"}}
+
+    def run(text: str) -> None:
+        agent.invoke({"messages": [HumanMessage(content=text)]}, config)
+
+    threads = [
+        threading.Thread(target=run, args=("Ana Silva writes.",)),
+        threading.Thread(target=run, args=("Bruno Costa writes.",)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(api_calls) == 2
+    later = max(api_calls, key=lambda c: len(c["labels"].get("entries", [])))
+    assert len(later["labels"]["entries"]) == 1  # the second call saw the first call's table
+    _assert_one_value_per_label(middleware, "c")
+
+
+def test_two_concurrent_async_calls_on_one_conversation_share_one_table(api_calls):
+    client = _slow_client(api_calls)
+    model = ScriptedChatModel(replies=[AIMessage(content="ok")] * 2)
+    middleware = OpamiProtectMiddleware(client)
+    agent = create_agent(model, middleware=[middleware])
+    config = {"configurable": {"thread_id": "c"}}
+
+    async def run() -> None:
+        await asyncio.gather(
+            agent.ainvoke({"messages": [HumanMessage(content="Ana Silva writes.")]}, config),
+            agent.ainvoke({"messages": [HumanMessage(content="Bruno Costa writes.")]}, config),
+        )
+
+    asyncio.run(run())
+
+    assert len(api_calls) == 2
+    assert (
+        len(max(api_calls, key=lambda c: len(c["labels"].get("entries", [])))["labels"]["entries"])
+        == 1
+    )
+    _assert_one_value_per_label(middleware, "c")
+
+
+def test_a_conversation_in_use_is_never_evicted(client):
+    middleware = OpamiProtectMiddleware(client, max_conversations=1)
+    a = middleware._acquire("thread_id:a")
+    b = middleware._acquire("thread_id:b")  # over the bound, but a is in use
+
+    assert set(middleware._conversations) == {"thread_id:a", "thread_id:b"}
+    assert middleware._acquire("thread_id:a") is a  # the same object: no second table for "a"
+
+    middleware._release(a)
+    middleware._release(a)
+    middleware._release(b)
+    assert len(middleware._conversations) == 1  # idle ones go once the bound is exceeded
 
 
 def test_conversations_in_memory_are_bounded_and_least_recently_used_goes_first(client):
