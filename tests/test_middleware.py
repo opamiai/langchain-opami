@@ -105,7 +105,7 @@ def test_tool_loop_badges_tool_results_and_hides_restored_ai_messages(client, ap
     assert len(model.seen) == 2
     for sent in model.seen:
         assert not any(real in sent for real in REAL)
-    # The second call protects the whole conversation again, the AI tool call included.
+    # The second call sends the AI tool call and the tool result, the new texts only.
     assert "[EMAIL_1]" in model.seen[1] and "[PERSON_2]" in model.seen[1]
     assert "ana.silva@lusomar.example" in api_calls[1]["text"]
     assert result["messages"][-1].content == "Ana Silva asked; the owner is Bruno Costa."
