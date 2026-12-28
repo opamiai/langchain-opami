@@ -209,8 +209,9 @@ table is refused otherwise. Load only tables you saved yourself.
 ## Cost
 
 What follows holds for a run with a `thread_id` (or with `shared_conversation=True`). Without one,
-the table lasts for one model call only, so every model call sends, and bills, the
-whole conversation again.
+every model call sends, and bills, the whole conversation again. The table then
+lasts for one model call only, unless `labels_in_state=True` carries it in the graph
+state from one model call of a run to the next.
 
 Every model call masks the texts of the conversation that Opami has not seen
 yet, so a long thread does not bill its old messages again on each turn. An agent
