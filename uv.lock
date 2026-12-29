@@ -642,7 +642,7 @@ wheels = [
 
 [[package]]
 name = "langchain-opami"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "langchain" },
@@ -665,7 +665,7 @@ requires-dist = [
     { name = "langchain", specifier = ">=1.0,<2" },
     { name = "langchain-core", specifier = ">=1.2.5,<2" },
     { name = "langgraph", specifier = ">=1.0.10,<2" },
-    { name = "opami-protect", specifier = ">=0.2.0,<0.3" },
+    { name = "opami-protect", specifier = ">=0.2.0,<0.4" },
 ]
 
 [package.metadata.requires-dev]
@@ -1061,14 +1061,14 @@ wheels = [
 
 [[package]]
 name = "opami-protect"
-version = "0.2.0"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b0/9a/be3f25cf42734455345d131d7b28488431d81ea566b2a79f9ef413c63fe7/opami_protect-0.2.0.tar.gz", hash = "sha256:514857a9bb48ba3a7bd75f7b807a8ca22d0d9da046096709d235d3672df12230", size = 140922, upload-time = "2026-12-19T14:58:18.781Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/86/5e/d7335fe71d11932868fd3ea34e75d438c5db0a5f35b3531cb4c0dba37ccf/opami_protect-0.3.0.tar.gz", hash = "sha256:a8f156c5ab7e4ca03dd19f8e682abd3cc95103888189823b13bc317d953866ea", size = 142430, upload-time = "2026-12-21T11:11:08.513Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/88/2b28124ce388f952f1575a5853727201370172163a95305405554c45d3c0/opami_protect-0.2.0-py3-none-any.whl", hash = "sha256:ed3049df6b7708058a79f56d62677fd589cf852552ff5c1f9c77dfdce7e8b2a0", size = 51953, upload-time = "2026-12-19T14:58:17.695Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/be/91e63eca3637a67f106657cb1960eb6b4a291bf552dba8fa0553392e87bd/opami_protect-0.3.0-py3-none-any.whl", hash = "sha256:c26152ab7ded89113df06437c9b784cce543d3444016f185e15f12828eb4428e", size = 53060, upload-time = "2026-12-21T11:11:07.421Z" },
 ]
 
 [[package]]
