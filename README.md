@@ -234,7 +234,7 @@ restart, masks its history once more.
 - Texts are joined with the fixed line `§§ message break §§`; a message that
   contains that line is refused.
 <!-- r63-live-check -->
-- Batch separator checked against the live API on 2026-12-05: 20/20 samples came back unchanged (opami-protect 0.1.0, langchain-opami 0.1.0).
+- Batch separator checked against the live API on 2026-12-29: 20/20 samples came back unchanged (opami-protect 0.3.0, langchain-opami 0.2.1).
 <!-- /r63-live-check -->
 - That line records the last run. A version of this package or of `opami-protect` that it does not name has not been checked against the live API.
 
