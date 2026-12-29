@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Works with `opami-protect` 0.3: the range is now `>=0.2.0,<0.4`. 0.2 keeps working; no code change.
+- README: what a run without a `thread_id` sends, and how `labels_in_state` carries the label table.
+
 ## 0.2.0
 
 - One label per person across the model calls of a conversation, through the SDK conversation. The `_rN`

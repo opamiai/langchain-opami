@@ -11,7 +11,7 @@ restored answer like the original text.
 
 ## Install
 
-Needs Python 3.11+, LangChain 1.x and `opami-protect` 0.2.0 or later (installed with the package). The same middleware for JavaScript is [`langchain-opami` on npm](https://github.com/opamiai/langchain-opami-js).
+Needs Python 3.11+, LangChain 1.x and `opami-protect` 0.2 or 0.3 (installed with the package). The same middleware for JavaScript is [`langchain-opami` on npm](https://github.com/opamiai/langchain-opami-js).
 
 ```bash
 pip install langchain-opami
@@ -173,7 +173,7 @@ table is refused otherwise. Load only tables you saved yourself.
 
 ## Upgrading from 0.1
 
-- Needs `opami-protect>=0.2.0,<0.3` (installed with the package).
+- Needs `opami-protect>=0.2.0,<0.4` (installed with the package).
 - `labels` is now a refused option (`load_labels` starts a conversation from a table).
 - A run with no `thread_id` gets a fresh table each call: labels are consistent
   inside the call, not across calls. Pass a `thread_id` to keep them across calls.
@@ -208,6 +208,11 @@ table is refused otherwise. Load only tables you saved yourself.
 
 ## Cost
 
+What follows holds for a run with a `thread_id` (or with `shared_conversation=True`). Without one,
+every model call sends, and bills, the whole conversation again. The table then
+lasts for one model call only, unless `labels_in_state=True` carries it in the graph
+state from one model call of a run to the next.
+
 Every model call masks the texts of the conversation that Opami has not seen
 yet, so a long thread does not bill its old messages again on each turn. An agent
 that calls tools makes several model calls per turn, and each sends its new
@@ -231,6 +236,7 @@ restart, masks its history once more.
 <!-- r63-live-check -->
 - Batch separator checked against the live API on 2026-12-05: 20/20 samples came back unchanged (opami-protect 0.1.0, langchain-opami 0.1.0).
 <!-- /r63-live-check -->
+- That line records the last run. A version of this package or of `opami-protect` that it does not name has not been checked against the live API.
 
 ## Develop
 
